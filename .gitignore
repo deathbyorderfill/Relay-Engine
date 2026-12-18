@@ -1,0 +1,13 @@
+/target/
+**/__pycache__/
+*.pyc
+*.log
+# weights live outside the repo (~/relay/weights)
+/weights/
+# downloaded eval data and run outputs
+models/*/eval/gsm8k/
+models/*/eval/*.json
+models/*/eval/*.ids
+models/*/eval/*.txt
+models/*/bench/tp_*.json
+/work/

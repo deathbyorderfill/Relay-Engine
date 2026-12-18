@@ -1,0 +1,17 @@
+[package]
+name = "relay-engine"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+# std only: no dependencies (no third-party code)
+[dependencies]
+
+[[bin]]
+name = "relay"
+path = "engine/src/main.rs"
+
+[profile.release]
+opt-level = 3
+debug = 1
+panic = "abort"
