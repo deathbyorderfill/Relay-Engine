@@ -1,6 +1,7 @@
 # Promoting a demobuild into main
 
-A demobuild (`scripts/demobuild.sh new <model> <name>`) is where a model is optimised. It reaches `main` only when every gate
+A demobuild (`scripts/demobuild.sh new <name>`, branch `demo/<name>`, at `~/relay/demobuilds/<name>`) is where a model is ported
+and optimised. It reaches `main` only when every gate
 below passes on the Spark, with the numbers written into the merge commit. Speed is measured after quality, never instead of it.
 
 ## Gates (in order)

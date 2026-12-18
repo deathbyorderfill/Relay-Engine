@@ -1,29 +1,23 @@
+#![allow(dead_code)]   // engine core is a library for the model folders; not every piece is used by every build
 //! Relay engine: Rust-native CUDA inference engine for DGX Spark (GB10); one binary, one folder per model under models/. std only.
-#[path = "../../models/qwen4-35b-a3b/src/chat.rs"] mod chat;
 mod cuda;
-#[path = "../../models/qwen4-35b-a3b/src/dflash.rs"] mod dflash;
-#[path = "../../models/qwen4-35b-a3b/src/engine.rs"] mod engine;
 mod fp;
 mod json;
-#[path = "../../models/nemochonk-nano-95b/src/mistral/mod.rs"] mod mistral;
-#[path = "../../models/qwen4-35b-a3b/src/model.rs"] mod model;
-#[path = "../../models/nemochonk-nano-95b/src/nemo.rs"] mod nemo;
-#[path = "../../models/nemochonk-nano-95b/src/nemo_engine.rs"] mod nemo_engine;
 mod safetensors;
 mod server;
 mod tc;
 mod tok;
-#[path = "../../models/qwen4-35b-a3b/src/tools.rs"] mod tools;
 mod weights;
 
 use std::path::PathBuf;
 
-pub fn default_view() -> String {
-    format!("{}/Qwen4-35B-A3B-NVFP4", safetensors::weights_dir())
-}
+pub fn default_view() -> String { safetensors::weights_dir() }
 
 fn usage() -> ! {
-    eprintln!("usage: relay <info | list [view] [--all] | q4-chat-check <oracle.json> | q4-oracle <oracle.json> | bench-pass | test-tc | test-qsa | test-tk | head-err [oracle.json] | serve [addr] [model] | tokenize ... | chat-render ... | mistral-tokenize <dir> <file | --text s> [--control] | mistral-chat-render <dir> <request.json> | mistral-test <dir> [vectors.jsonl] | mistral-serve-echo <dir> [addr] | load-test ... | bw | mma-peak | launch-lat | gemm-roof | gemm-bench>");
+    eprintln!("usage: relay <command> ...
+  engine probes:  info | bw | mma-peak | launch-lat | gemm-roof | gemm-bench
+  weights:        list <weights dir> [--all] | load-test <weights dir> [prefix] [--drop-cache]
+  models add their own commands (see models/<model>/README.md on their branch)");
     std::process::exit(2)
 }
 
@@ -80,44 +74,7 @@ fn list(view: &str, all: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn tokenize(a: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let t0 = std::time::Instant::now();
-    let t = tok::Tokenizer::load(std::path::Path::new(&a[0]))?;
-    eprintln!("tokenizer loaded in {:.0} ms ({} vocab)", t0.elapsed().as_secs_f64() * 1e3, t.vocab.len());
-    if a.get(1).map(|s| s.as_str()) == Some("--bench") {
-        let s = std::fs::read_to_string(&a[2])?;
-        let t1 = std::time::Instant::now();
-        let ids = t.encode(&s);
-        let dt = t1.elapsed().as_secs_f64();
-        let ok = t.decode(&ids) == s;
-        println!("{} bytes -> {} tokens in {:.1} ms ({:.1} MB/s), roundtrip {}", s.len(), ids.len(), dt * 1e3, s.len() as f64 / dt / 1e6, ok);
-        return Ok(());
-    }
-    for f in &a[1..] {
-        let s = std::fs::read_to_string(f)?;
-        let ids = t.encode(&s);
-        println!("{}", ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
-    }
-    Ok(())
-}
 
-fn chat_render(a: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let j = json::Json::parse(&std::fs::read_to_string(&a[0])?)?;
-    let mut out = vec![];
-    for c in j.as_arr().ok_or("cases must be an array")? {
-        let o = chat::ChatOpts {
-            enable_thinking: c.get("enable_thinking").and_then(|x| x.as_bool()),
-            reasoning_effort: c.get("reasoning_effort").and_then(|x| x.as_str()).map(|s| s.to_string()),
-            preserve_thinking: c.get("preserve_thinking").and_then(|x| x.as_bool()),
-            add_generation_prompt: true,
-        };
-        let r = chat::normalize(c.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]))
-            .and_then(|m| chat::render(&m, c.get("tools").and_then(|x| x.as_arr()), &o));
-        out.push(match r { Ok(s) => json::Json::Str(s), Err(e) => json::Json::Obj(vec![("error".into(), json::Json::Str(e))]) });
-    }
-    println!("{}", json::Json::Arr(out).dump());
-    Ok(())
-}
 
 fn load_test(view: &str, prefix: &str, drop: bool) -> Result<(), Box<dyn std::error::Error>> {
     if mem_available_gib() < 8.0 { return Err("MemAvailable < 8 GiB".into()); }
@@ -142,29 +99,7 @@ fn load_test(view: &str, prefix: &str, drop: bool) -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-fn serve_echo(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let tok_dir = std::env::var("FERRITE_MODEL").unwrap_or_else(|_| default_view());
-    let tok = std::sync::Arc::new(tok::Tokenizer::load_from_dir(&tok_dir)?);
-    let im_start = tok.id("<|im_start|>").unwrap();
-    let eos = vec![tok.id("<|im_end|>").unwrap(), tok.id("<|endoftext|>").unwrap()];
-    let think_end = tok.id("</think>");
-    let srv = std::sync::Arc::new(server::Server { tok, engine: std::sync::Arc::new(server::EchoEngine { im_start }), model: "qwen4".into(), eos, think_end });
-    srv.serve(addr)?;
-    Ok(())
-}
 
-fn serve(addr: &str, name: &str, view: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let t_boot = std::time::Instant::now();
-    let tok = std::sync::Arc::new(tok::Tokenizer::load_from_dir(view)?);
-    let eos = vec![tok.id("<|im_end|>").unwrap(), tok.id("<|endoftext|>").unwrap()];
-    let think_end = tok.id("</think>");
-    eprintln!("ferrite: </think> token {:?}", think_end);
-    let engine = engine::BatchEngine::start(view)?;
-    eprintln!("ferrite: server boot total {:.2} s (listening on {addr}, model={name})", t_boot.elapsed().as_secs_f64());
-    let srv = std::sync::Arc::new(server::Server { tok, engine: std::sync::Arc::new(engine), model: name.into(), eos, think_end });
-    srv.serve(addr)?;
-    Ok(())
-}
 
 fn bw() -> Result<(), Box<dyn std::error::Error>> {
     let d = cuda::Device::open(0)?;
@@ -228,14 +163,6 @@ fn mma_peak() -> Result<(), Box<dyn std::error::Error>> {
     d.sync()?; Ok(())
 }
 
-/// nemo-serve <model dir> [addr]: OpenAI-compatible API for NemoChonk Nano (binds 127.0.0.1 unless told otherwise).
-fn nemo_serve(dir: &str, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
-    // fail before loading 56 GiB of weights if another server already holds the port
-    drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another nemo-serve running?"))?);
-    let engine = nemo_engine::NemoEngine::start(dir)?;
-    eprintln!("nemo: serving on http://{addr}");
-    mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano")
-}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -251,44 +178,6 @@ fn main() {
         "launch-lat" => launch_lat(),
         "gemm-roof" => tc::gemm_roof(),
         "gemm-bench" => tc::gemm_bench(),
-        "hc-bench" => tc::hc_bench(),
-        "serve" => serve(
-            a.get(2).map(|s| s.as_str()).unwrap_or("0.0.0.0:30000"),
-            a.get(3).map(|s| s.as_str()).unwrap_or("qwen4"),
-            a.get(4).map(|s| s.as_str()).unwrap_or(&view),
-        ),
-        "q4-chat-check" => model::q4_chat_check(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "q4-oracle" => model::q4_oracle(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "test-dflash" => model::test_dflash(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "test-tree" => model::test_tree(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "test-rowbisect" => model::test_rowbisect(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "test-rowseq" => model::test_rowseq(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "test-gdnrace" => model::test_gdnrace(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "test-prefilldet" => model::test_prefilldet(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "test-rowdep" => model::test_rowdep(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "bench-pass" => model::bench_pass(&view),
-        "score-check" => model::score_check(&view, a.get(2).map(|s| s.as_str())),
-        "prefill-hash" => model::prefill_hash(&view),
-        "dump-moe-cal" => model::dump_moe_cal(&view, a.get(2).map(|s| s.as_str()).unwrap_or(""), a.get(3).map(|s| s.as_str()).unwrap_or("")),
-        "nemo-taps" => nemo::cli_taps(&a[2], &a[3], &a[4]),
-        "nemo-serve" => nemo_serve(&a[2], a.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:30001")),
-        "nemo-score" => nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
-        "nemo-gemm-bench" => nemo::cli_gemm_bench(&a[2]),
-        "nemo-bench" => nemo::cli_bench(&a[2]),
-        "nemo-selftest" => nemo::cli_selftest(&a[2], &a[3]),
-        "nemo-gen" => nemo::cli_gen(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16), flag("--step")),
-        "test-tools" => tools::selftest(),
-        "test-tc" => tc::test(&arg_view),
-        "test-qsa" => model::test_qsa(),
-        "test-tk" => model::test_tk(),
-        "head-err" => model::head_err(&view, a.get(2).map(|s| s.as_str()).unwrap_or("models/qwen4-35b-a3b/bench/sglang_oracle.json")),
-        "tokenize" => tokenize(&a[2..]),
-        "chat-render" => chat_render(&a[2..]),
-        "serve-echo" => serve_echo(a.get(2).map(|s| s.as_str()).unwrap_or("127.0.0.1:8091")),
-        "mistral-tokenize" => mistral::cli_tokenize(&a[2..]),
-        "mistral-chat-render" => mistral::cli_chat_render(&a[2..]),
-        "mistral-test" => mistral::cli_test(&a[2..]),
-        "mistral-serve-echo" => mistral::cli_serve_echo(&a[2..]),
         "load-test" => load_test(&arg_view, a.get(3).map(|s| s.as_str()).unwrap_or("model.language_model.layers.0."), flag("--drop-cache")),
         _ => usage(),
     };

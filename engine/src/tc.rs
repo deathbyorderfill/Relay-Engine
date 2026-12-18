@@ -90,7 +90,6 @@ pub struct Tc {
     pub gath: Func,
     pub scat: Func,
     skred: Func,
-    skred_hc_act: Func,
     _mb: Module,
     target_blocks: usize,
     min_it: usize,
@@ -741,9 +740,8 @@ impl Tc {
         let group_c = m.func("moe_group_c")?; group_c.set_max_dyn_smem(64 * 1024)?;
         let group2 = if env_bool("FERRITE_MOE_GROUP2", true) { Some(m.func("moe_group2")?) } else { None };
         let (gath, scat) = (m.func("gather_bytes")?, m.func("scatter_bytes")?);
-        let mb = Module::load(cuda::cubin("fwdb"))?;
+        let mb = Module::load(cuda::cubin("reduce"))?;
         let skred = mb.func("splitk_reduce")?;
-        let skred_hc_act = mb.func("splitk_reduce_hc_act")?;
         // SFP smem: LUT 8 KB + gu 2 x 43,008 B slots / dn 3 x 29,824 B slots (+ meta + mbarriers); see kernels/tcg.cu
         for nt in 1..=4 {
             f[&format!("tc_sfp_gu_nt{nt}")].set_max_dyn_smem(SFP_GU_SMEM as i32)?;
@@ -767,7 +765,7 @@ impl Tc {
             dn_bf: 0, dn_bf_buf: None,
             hcx: env_usize("FERRITE_HCX", HCX_DEFAULT),
             balance: env_bool("FERRITE_MOE_BALANCE", true),
-            gath, scat, skred, skred_hc_act, _mb: mb,
+            gath, scat, skred, _mb: mb,
             target_blocks: env_usize("FERRITE_TC_BLOCKS", 192),
             min_it: env_usize("FERRITE_TC_MINIT", 1),
             skp_bytes: 16 << 20,
@@ -1092,47 +1090,6 @@ impl Tc {
             unsafe { self.skred.launch((((m * n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![p, ks_, m_, n_, y, ldy_, ws2])?; }
         }
         Ok(())
-    }
-
-    /// Decode fused HC-down (+ optional HC-inject) + splitk_reduce_hc_act via tc_coal_multi_mix:
-    /// Eliminates all 81 hc_act_b launches AND all 80 hc.inject splitk_reduce launches (-161 launches/pass), 100% bit-exact!
-    #[allow(clippy::too_many_arguments)]
-    pub fn hc_down_act_decode(&self, w_dn: u64, ws_dn: u64, w_inj: u64, x: u64, m: usize, _dn: u64, act256: u64, inj_out: u64, skp: u64, s: &Stream) -> R<bool> {
-        let ct = ct_of(m);
-        if m >= self.tiled_min || m >= self.mx8_mma_min || m <= self.wmax() || !self.coal_dense || ct > 4 || !env_bool("FERRITE_HC_ACT_FUSE", true) {
-            return Ok(false);
-        }
-        let (_, ks_dn) = self.plan_m(MX8, 256, 8192, m, 0, false);
-        if ks_dn <= 1 || (8192 / ks_dn) % 128 != 0 { return Ok(false); }
-        let ks_inj = if inj_out != 0 {
-            let (_, ki) = self.plan_m(BF16, 4, 8192, m, 0, false);
-            if ki < 1 || (8192 / ki) % 64 != 0 { return Ok(false); }
-            ki
-        } else { 0 };
-        let mut off = (ks_dn * m * 256 * 4) as u64;
-        off = (off + 255) & !255;
-        let p_inj = if inj_out != 0 { skp + off } else { 0u64 };
-        if inj_out != 0 { off += (ks_inj * m * 4 * 4) as u64; off = (off + 255) & !255; }
-        if off as usize > self.skp_bytes { return Ok(false); }
-        #[repr(C)] #[derive(Clone, Copy, Default)]
-        struct MM { w: u64, s: u64, y: u64, ws2: f32, n: i32, ldy: i32, ks: i32, b0: i32, pad: i32 }
-        #[repr(C)] #[derive(Clone, Copy)]
-        struct MA { m: [MM; 6], nmat: i32, pad: i32 }
-        let mut a = MA { m: [MM::default(); 6], nmat: if inj_out != 0 { 2 } else { 1 }, pad: 0 };
-        a.m[0] = MM { w: w_dn, s: ws_dn, y: skp, ws2: 1.0, n: 256, ldy: 256, ks: ks_dn as i32, b0: 0, pad: MX8 as i32 };
-        let mut b0 = 4 * ks_dn; // (256 + 63) / 64 = 4
-        if inj_out != 0 {
-            a.m[1] = MM { w: w_inj, s: 0, y: p_inj, ws2: 1.0, n: 4, ldy: 4, ks: ks_inj as i32, b0: b0 as i32, pad: BF16 as i32 };
-            b0 += ks_inj; // (4 + 63) / 64 = 1
-        }
-        let f = &self.f[&format!("tc_coal_multi_mix_c{ct}")];
-        let (ldx_, k_, m_, ksd_, ksi_) = (8192i32, 8192i32, m as i32, ks_dn as i32, ks_inj as i32);
-        let grid = (b0 as u32, ((m + 8 * ct - 1) / (8 * ct)) as u32, 1);
-        unsafe {
-            f.launch(grid, (128, 1, 1), 0, s.s, &mut args![a, x, ldx_, k_, m_])?;
-            self.skred_hc_act.launch((m as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![skp, ksd_, m_, act256, p_inj, ksi_, inj_out])?;
-        }
-        Ok(true)
     }
 
     /// Mixed-format multi-matrix projection (each mat carries its own fmt: 0=BF16, 1=FP4, 3=MX8).
@@ -2094,154 +2051,3 @@ pub fn gemm_bench() -> R<()> {
     Ok(())
 }
 
-/// hc-bench: hyper-connection write-back kernels in isolation at M = FERRITE_HB_M (default 4096), synthetic operands.
-/// Old (fwdb.cu) vs new (hcx.cu) from one binary, outputs compared bit for bit. FERRITE_HB_ABL is passed to kernels that take it.
-pub fn hc_bench() -> R<()> {
-    if crate::mem_available_gib() < 16.0 { return Err("MemAvailable < 16 GiB".into()); }
-    let _d = Device::open(0)?;
-    let s = Stream::new()?;
-    let m = env_usize("FERRITE_HB_M", 4096);
-    let iters = env_usize("FERRITE_HB_ITERS", 10);
-    let only = std::env::var("FERRITE_HB_ONLY").unwrap_or_default();
-    let (d, sd) = (2048usize, 8192usize);
-    let mo = Module::load(cuda::cubin("fwdb"))?;
-    let mx = Module::load(cuda::cubin("hcx"))?;
-    let old = mo.func("hc_wb_norm_b")?;
-    let h0 = DBuf::from_slice(&rand_bf16(m * sd, 11, sd))?;
-    let h = DBuf::new(m * sd * 2)?;
-    let branch = DBuf::from_slice(&rand_bf16(m * d, 12, d))?;
-    let sb = DBuf::from_slice(&rand_bf16(m * 8 * d, 13, d))?;
-    let sdb = DBuf::from_slice(&rand_bf16(m * d, 14, d))?;
-    let mut rng = Rng::new(15);
-    let wts: Vec<f32> = (0..m * 9).map(|_| rng.unif().abs() * 0.3).collect();
-    let inj: Vec<f32> = (0..m * 4).map(|_| bf16_to_f32(f32_to_bf16(1.0 + rng.unif()))).collect();
-    let (wts, inj) = (DBuf::from_slice(&wts)?, DBuf::from_slice(&inj)?);
-    let nw = DBuf::from_slice(&rand_bf16(sd, 16, 0))?;
-    let injw = DBuf::from_slice(&rand_bf16(4 * sd, 17, 0))?;
-    let normed = DBuf::new(m * sd * 2)?;
-    let inj_out = DBuf::new(m * 4 * 4)?;
-    let (mi, nul, ns) = (m as i32, 0u64, 9i32);
-    let (hp, brp, sbp, sdp, wtp, injp, nwp, nrp, iwp, iop) = (h.ptr, branch.ptr, sb.ptr, sdb.ptr, wts.ptr, inj.ptr, nw.ptr, normed.ptr, injw.ptr, inj_out.ptr);
-    // (label, kernel name or "" for old, threads per block, rows per block)
-    let mut vars: Vec<(String, String, usize, usize)> = vec![("old 1024/row".into(), String::new(), 1024, 1)];
-    for spec in std::env::var("FERRITE_HB_VARS").unwrap_or("hc_wb_abl:1024:1".into()).split(',') {
-        let p: Vec<&str> = spec.split(':').collect();
-        vars.push((spec.to_string(), p[0].to_string(), p[1].parse().unwrap(), p[2].parse().unwrap()));
-    }
-    if only.is_empty() || only == "wtest" {
-        let nb = 256usize << 20;
-        let buf = DBuf::new(nb)?;
-        let f = mx.func("hx_wtest")?;
-        let p = buf.ptr;
-        for (mode, name) in [(0i32, "16 B stores, 4 threads per line"), (1, "64 B by one thread"), (2, "2 B stores"), (3, "read line, then 64 B by one thread")] {
-            let us = time(&s, 5, |_| { unsafe { f.launch((1536, 1, 1), (512, 1, 1), 0, s.s, &mut args![p, nb, mode])?; } Ok(()) })?;
-            println!("DRAM write probe, {name:36}: {:6.1} GB/s", nb as f64 / us / 1e3);
-        }
-    }
-    if only == "wtest" {
-        let buf = DBuf::new(256 << 20)?;
-        let f = mx.func("hx_wtest")?;
-        let p = buf.ptr;
-        for mb in [2usize, 4, 8, 16, 32, 64] {
-            let nb = mb << 20;
-            for mode in [0i32, 2, 3] {
-                let us = time(&s, 200, |_| { unsafe { f.launch((96, 1, 1), (512, 1, 1), 0, s.s, &mut args![p, nb, mode])?; } Ok(()) })?;
-                println!("rewrite a {mb:3} MiB window, mode {mode}: {:7.1} us  {:6.1} GB/s", us, nb as f64 / us / 1e3);
-            }
-        }
-        return Ok(());
-    }
-    let abl = env_usize("FERRITE_HB_ABL", 0) as i32;
-    if only.is_empty() || only.starts_with("upmix") {
-        // HC up 8192x256 (MXFP8, rows permuted 4d+s) + sigmoid gate + mix over the 4 streams
-        let mt = Module::load(cuda::cubin("tcg"))?;
-        let up_bf = DBuf::from_slice(&rand_bf16(sd * 256, 21, 0))?;
-        let (wq, wsc) = requant8(up_bf.ptr, sd, 256, &s)?;
-        let x = DBuf::from_slice(&rand_bf16(m * 256, 22, 256))?;
-        let nrm = DBuf::from_slice(&rand_bf16(m * sd, 23, sd))?;
-        let mixed = DBuf::new(m * d * 2)?;
-        let (wp, wsp, xp, np, mp) = (wq.ptr, wsc.ptr, x.ptr, nrm.ptr, mixed.ptr);
-        let sm = (2 * mx8_pt_stage(16)) as u32;
-        let mut ref_h = 0u64;
-        let mut uv: Vec<String> = vec!["old".into(), "abl".into()];
-        for v in std::env::var("FERRITE_HB_UVARS").unwrap_or_default().split(',') { if !v.is_empty() { uv.push(v.to_string()); } }
-        for v in &uv {
-            let run = |_: usize| -> R<()> {
-                unsafe {
-                    match v.as_str() {
-                        "old" => { let f = mt.func("tc_mxf8_upmix_r16_s2")?; f.set_max_dyn_smem(sm as i32).ok(); f.launch((((m + 63) / 64) as u32, 64, 1), (256, 1, 1), sm, s.s, &mut args![wp, wsp, xp, mi, np, mp])?; }
-                        "abl" => { let f = mt.func("tc_mxf8_upmix_abl")?; f.launch((((m + 63) / 64) as u32, 64, 1), (256, 1, 1), sm, s.s, &mut args![wp, wsp, xp, mi, np, mp, abl])?; }
-                        spec => {
-                            // name:threads:tokens_per_cta:ny:smem_bytes
-                            let p: Vec<&str> = spec.split(':').collect();
-                            let f = if p[0].starts_with("tc_") { mt.func(p[0])? } else { mx.func(p[0])? };
-                            let (th, tm, ny, smb): (u32, usize, u32, u32) = (p[1].parse().unwrap(), p[2].parse().unwrap(), p[3].parse().unwrap(), p[4].parse().unwrap());
-                            if smb > 48 * 1024 { f.set_max_dyn_smem(smb as i32)?; }
-                            f.launch((((m + tm - 1) / tm) as u32, ny, 1), (th, 1, 1), smb, s.s, &mut args![wp, wsp, xp, mi, np, mp, abl])?;
-                        }
-                    }
-                }
-                Ok(())
-            };
-            mixed.zero()?;
-            run(0)?; s.sync()?;
-            let hsh = fnv(&mixed.download::<u8>(m * d * 2)?);
-            if v == "old" { ref_h = hsh; }
-            let us = time(&s, iters, run)?;
-            println!("upmix                    {v:28} {:8.3} ms  {}", us / 1e3, if hsh == ref_h { "bit-identical" } else { "DIFFERENT" });
-        }
-        if only.starts_with("upmix") { return Ok(()); }
-    }
-    for moe in [false, true] {
-        for with_inj in [true, false] {
-            let tag = format!("wb {} {}", if moe { "moe" } else { "branch" }, if with_inj { "+inject" } else { "no-inject" });
-            if !only.is_empty() && !tag.contains(only.as_str()) { continue; }
-            let (iw, io) = if with_inj { (iwp, iop) } else { (0u64, 0u64) };
-            let mut ref_h = 0u64;
-            for (label, name, bd, rpb) in &vars {
-                let f = if name.is_empty() { old } else { mx.func(name)? };
-                let grid = ((m + rpb - 1) / rpb) as u32;
-                let subr = env_usize("FERRITE_HB_SUBR", 0);
-                let run = |_: usize| -> R<()> {
-                    if subr > 0 && name.is_empty() {
-                        // sub-chunked: rows [r0, r0 + subr) per launch, normed window reused (rows from 0)
-                        let mut r0 = 0usize;
-                        while r0 < m {
-                            let g = (m - r0).min(subr) as u32; let o = r0 as u64;
-                            let (h_, br_, wt_, inj_, sb_, sd_) = (hp + o * 16384, brp + o * 4096, wtp + o * 36, injp + o * 16, sbp + o * 32768, sdp + o * 4096);
-                            let io_ = if io != 0 { io + o * 16 } else { 0 };
-                            unsafe {
-                                if moe { f.launch((g, 1, 1), (*bd as u32, 1, 1), 0, s.s, &mut args![h_, nul, nul, wt_, ns, inj_, sb_, sd_, nwp, nrp, iw, io_])?; }
-                                else { f.launch((g, 1, 1), (*bd as u32, 1, 1), 0, s.s, &mut args![h_, br_, nul, nul, ns, inj_, nul, nul, nwp, nrp, iw, io_])?; }
-                            }
-                            r0 += subr;
-                        }
-                        return Ok(());
-                    }
-                    unsafe {
-                        if name.is_empty() {
-                            if moe { f.launch((grid, 1, 1), (*bd as u32, 1, 1), 0, s.s, &mut args![hp, nul, nul, wtp, ns, injp, sbp, sdp, nwp, nrp, iw, io])?; }
-                            else { f.launch((grid, 1, 1), (*bd as u32, 1, 1), 0, s.s, &mut args![hp, brp, nul, nul, ns, injp, nul, nul, nwp, nrp, iw, io])?; }
-                        } else {
-                            let last = if name.ends_with("_abl") { abl } else { mi };
-                            if moe { f.launch((grid, 1, 1), (*bd as u32, 1, 1), 0, s.s, &mut args![hp, nul, wtp, injp, sbp, sdp, nwp, nrp, iw, io, last])?; }
-                            else { f.launch((grid, 1, 1), (*bd as u32, 1, 1), 0, s.s, &mut args![hp, brp, nul, injp, nul, nul, nwp, nrp, iw, io, last])?; }
-                        }
-                    }
-                    Ok(())
-                };
-                cuda::copy_d2d(h.ptr, h0.ptr, m * sd * 2, &s)?;
-                inj_out.zero()?;
-                run(0)?; s.sync()?;
-                let mut hsh = fnv(&h.download::<u8>(m * sd * 2)?);
-                hsh ^= fnv(&normed.download::<u8>(m * sd * 2)?).rotate_left(7);
-                hsh ^= fnv(&inj_out.download::<u8>(m * 16)?).rotate_left(13);
-                if name.is_empty() { ref_h = hsh; }
-                cuda::copy_d2d(h.ptr, h0.ptr, m * sd * 2, &s)?;
-                let us = time(&s, iters, run)?;
-                println!("{tag:24} {label:28} {:8.3} ms  {}", us / 1e3, if hsh == ref_h { "bit-identical" } else { "DIFFERENT" });
-            }
-        }
-    }
-    Ok(())
-}

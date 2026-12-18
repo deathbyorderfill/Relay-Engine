@@ -3,12 +3,9 @@
 One zero-dependency Rust + CUDA inference engine for the NVIDIA DGX Spark (GB10, `sm_121a`), with one folder per model.
 
 ```
-engine/                 shared core: CUDA driver bindings, weight loader, tensor-core GEMM library, HTTP server, tokenizer utils
+engine/                 shared core: CUDA driver bindings, weight loader, tensor-core GEMM library, HTTP/serving helpers, tokenizer utils
   src/  kernels/
-models/
-  qwen4-35b-a3b/        Qwen4-35B-A3B: H32-SF4D64 (default) and NVFP4 experts, DFlash2 drafts
-  nemochonk-nano-95b/   Mistral NemoChonk Nano 95B-A7B Preview: GDP + sparse attention, MXFP4 experts, MTP drafts
-    src/ kernels/ scripts/ spec/ reference/ eval/ bench/
+models/                 production models (promoted from demobuilds); one folder each: src/ kernels/ scripts/ spec/ eval/ bench/
 scripts/demobuild.sh    create / list / drop demobuilds
 docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 ```
@@ -22,8 +19,8 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 ~/relay/gpu.lock        held by whichever model server or benchmark owns the GPU
 ```
 
-Build once for every model: `cargo build --release` (binary `target/release/relay`). Each model folder has its own README with
-the weights it needs, how to serve it, and how it is tested.
+`main` holds the engine and every promoted model; it builds one binary, `target/release/relay`. A model in progress lives
+on its own branch, `demo/<model>`, checked out at `~/relay/demobuilds/<model>`, where it is built, served and optimised until it
+passes docs/PROMOTE.md and is merged.
 
-Notes: the kernels of every model folder compile into the one binary; the shared GEMM code (`engine/src/tc.rs`) still loads two
-Qwen4 kernel files (`fwdb`, `hcx`), so the Qwen4 kernels are part of every build.
+Models in progress: NemoChonk Nano 95B-A7B Preview (`demo/nemochonk`).

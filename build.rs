@@ -41,7 +41,7 @@ fn main() {
     let arch = detect_arch();
     // kernels: the shared library (engine/kernels) plus every model folder (models/*/kernels), all in one binary
     let mut dirs = vec![PathBuf::from("engine/kernels")];
-    for e in fs::read_dir("models").unwrap() { let k = e.unwrap().path().join("kernels"); if k.is_dir() { dirs.push(k); } }
+    if let Ok(rd) = fs::read_dir("models") { for e in rd { let k = e.unwrap().path().join("kernels"); if k.is_dir() { dirs.push(k); } } }
     dirs.sort();
     for d in &dirs { println!("cargo:rerun-if-changed={}", d.display()); }
     println!("cargo:rerun-if-env-changed=FERRITE_ARCH");
