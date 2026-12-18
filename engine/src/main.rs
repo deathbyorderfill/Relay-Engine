@@ -199,6 +199,7 @@ fn main() {
         "nemo-score" => nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
         "nemo-gemm-bench" => nemo::cli_gemm_bench(&a[2]),
         "nemo-bench" => nemo::cli_bench(&a[2]),
+        "nemo-head-err" => nemo::cli_head_err(&a[2], &a[3]),
         "nemo-selftest" => nemo::cli_selftest(&a[2], &a[3]),
         "nemo-gen" => nemo::cli_gen(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16), flag("--step")),
         "mistral-tokenize" => mistral::cli_tokenize(&a[2..]),

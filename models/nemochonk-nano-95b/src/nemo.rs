@@ -71,6 +71,8 @@ pub struct Nemo {
     mx8: HashMap<u64, (u64, u64)>, _mx8_bufs: Vec<DBuf>,
     /// FP8 copy of the output head (codes, scales) for the screening pass; (0, 0) = no screening
     head8: (u64, u64),
+    /// NEMO_HEAD4: NVFP4 copy of the output head (codes, scales, global scale) for screening and drafting; slack in logits
+    head4: Option<(DBuf, DBuf, f32)>, slack4: f32,
     _dev: Device, pub s: Stream, _m: Module, f: HashMap<&'static str, Func>, w: Weights,
     blocks: Vec<Block>, gdp: Vec<Gdp>, att: Vec<Att>, mtp: Option<MtpW>,
     emb: u64, out_w: u64, readout: Port, full: bool,
@@ -93,10 +95,12 @@ pub struct Nemo {
     /// NEMO_PROF=1: wall time per stage (the stream is synced at every mark, so only use it for profiling)
     prof: Option<std::cell::RefCell<(Instant, Vec<(&'static str, f64)>)>>,
     kprof: Option<std::cell::RefCell<Vec<(String, cuda::Event, cuda::Event)>>>,
+    /// with NEMO_KPROF: (MoE layers, distinct experts used) since the last kprof_take
+    kexp: std::cell::Cell<(u64, u64)>,
 }
 
 const KERNELS: &[&str] = &["nm_embed", "nm_norm", "nm_read", "nm_write", "nm_add", "nm_q8", "nm_q8w", "nm_gemm", "nm_act", "nm_route", "nm_exp1", "nm_exp2",
-    "nm_combine", "nm_gdp_conv", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_attn", "nm_idx_score", "nm_topk", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2"];
+    "nm_combine", "nm_gdp_conv", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_attn", "nm_idx_score", "nm_topk", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2"];
 
 fn env_att_dense() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| env_bool("NEMO_ATT_DENSE", true)) }
 fn mem_available_gib() -> f64 {
@@ -313,11 +317,17 @@ impl Nemo {
         let skp = DBuf::new(tc.as_ref().map(|t| t.skp_bytes).unwrap_or(16))?;
         if let Some(t) = &tc { t.cls.set(1); }
         let skp2 = DBuf::new(tc.as_ref().map(|t| t.skp_bytes).unwrap_or(16))?;
+        let head4 = if head_screen && env_bool("NEMO_HEAD4", true) {
+            let (c, sc, g) = crate::tc::requant4(w.ptr("output.weight"), 0, VOCAB, D, 1, &s)?;
+            eprintln!("nemo: NVFP4 head copy for screening and drafting ({:.0} MB)", (c.bytes + sc.bytes) as f64 / 1e6);
+            Some((c, sc, g[0]))
+        } else { None };
         Ok(Nemo { s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true),
-            head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), pass: std::cell::Cell::new(None), dense_ctx,
+            head4, slack4: std::env::var("NEMO_SLACK4").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0), head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), pass: std::cell::Cell::new(None), dense_ctx,
             draft_vocab: env_usize("NEMO_DRAFT_VOCAB", 65536).clamp(1024, VOCAB),
             fuse: env_bool("NEMO_FUSE", true),
             expert_a8: env_bool("NEMO_EXPERT_A8", true), expert_a8_2: env_bool("NEMO_EXPERT_A8_2", true), trunk_q8, kv8: env_bool("NEMO_KV8", true), taps: std::cell::RefCell::new(None),
+            kexp: std::cell::Cell::new((0, 0)),
             kprof: if env_bool("NEMO_KPROF", false) { Some(std::cell::RefCell::new(vec![])) } else { None },
             prof: if env_bool("NEMO_PROF", false) { Some(std::cell::RefCell::new((Instant::now(), vec![]))) } else { None } })
     }
@@ -445,7 +455,7 @@ impl Nemo {
         let (d0, d1, nrd) = (mk(0), mk(1), reads.len() as i32);
         let (r, ld) = (self.b.r.ptr, D as i32);
         let (w0, w1, w2, r0, r1, r2) = (p.wr[0], p.wr[1], p.wr[2], p.ret[0], p.ret[1], p.ret[2]);
-        self.l("nm_write_read", (m as u32, 1), 256, &mut args![r, u, ld, u2, ld, w0, w1, w2, r0, r1, r2, nrd, d0, d1])
+        self.l("nm_write_read", (m as u32, 1), 1024, &mut args![r, u, ld, u2, ld, w0, w1, w2, r0, r1, r2, nrd, d0, d1])
     }
     fn norm(&self, x: u64, ldx: usize, n: usize, w: u64, y: u64, ldy: usize, m: usize) -> R<()> {
         let (ldx_, n_, ldy_, eps) = (ldx as i32, n as i32, ldy as i32, 1e-5f32);
@@ -462,7 +472,7 @@ impl Nemo {
         if x_snapped { self.gemm(w1, x, D, h, hid, true, hid, D, m)?; } else { self.lin8(w1, x, D, h, hid, hid, D, m)?; }
         let (ld, n_) = (hid as i32, hid as i32);
         if self.fuse && self.trunk_q8 {
-            self.l("nm_act_q8", (m as u32, 1), 256, &mut args![h, ld, n_])?;
+            self.l("nm_act_q8", (m as u32, 1), 1024, &mut args![h, ld, n_])?;
             self.gemm(w2, h, hid, y, D, true, D, hid, m)?;
         } else {
             self.l("nm_act", (m as u32, 1), 256, &mut args![h, ld, n_])?;
@@ -615,11 +625,14 @@ impl Nemo {
             // decode: group the pairs by expert on the device, read each used expert once
             let (entp, prsp, nx, pp) = (b.ent.ptr, b.prs.ptr, b.nexp.ptr, p as i32);
             self.pm("dmoe route+down");
-            if !grouped { self.l("nm_group", (1, 1), 512, &mut args![ids, pp, entp, prsp, nx])?; }
+            if !grouped { self.l(if self.fuse { "nm_group2" } else { "nm_group" }, (1, 1), 512, &mut args![ids, pp, entp, prsp, nx])?; }
+            if self.kprof.is_some() { self.cs().sync()?; let ne: Vec<i32> = b.nexp.download(1)?; let (l, e) = self.kexp.get(); self.kexp.set((l + 1, e + ne[0] as u64)); }
             self.pm("dmoe group");
             if env_bool("NEMO_DX", true) {
                 let snap = (self.expert_a8 && self.expert_a8_2) as i32;
-                match env_usize("NEMO_DX1_L", 8) {
+                match env_usize("NEMO_DX1_L", 16) {
+                    16 => self.l("nm_dx1c", (128, p), 256, &mut args![tab, entp, prsp, nx, z, ea, snap])?,
+                    32 => self.l("nm_dx1c8", (64, p), 256, &mut args![tab, entp, prsp, nx, z, ea, snap])?,
                     l @ (2 | 4) => { let kn = if l == 4 { "nm_dx1_l4" } else { "nm_dx1_l2" }; self.l(kn, ((4096 * l / 256) as u32, p), 256, &mut args![tab, entp, prsp, nx, z, ea, snap])?; }
                     _ => { let snapz = 0i32; self.l("nm_dx1_r1", (128, p), 256, &mut args![tab, entp, prsp, nx, z, ea, snap, snapz])?; }      // z is snapped by nm_route2
                 }
@@ -914,8 +927,11 @@ impl Nemo {
         if self.head8.0 == 0 || self.tc.is_none() || count > self.lmax || count >= TC_MIN { return Ok(None); }
         let (tc, b) = (self.tc.as_ref().unwrap(), &self.b);
         let h = b.hfin.ptr + (first * D * 2) as u64;
-        tc.dense(crate::tc::MX8, self.head8.0, self.head8.1, 1.0, h, D, b.logits.ptr, VOCAB, VOCAB, D, count, 4 * self.mmax, self.skp.ptr, &self.s)?;
-        b.cut.upload(&cut.iter().map(|c| c + SCREEN_SLACK).collect::<Vec<f32>>())?;
+        let slack = match &self.head4 {
+            Some((c, sc, g)) => { tc.dense(crate::tc::FP4, c.ptr, sc.ptr, *g, h, D, b.logits.ptr, VOCAB, VOCAB, D, count, 4 * self.mmax, self.skp.ptr, &self.s)?; self.slack4 }
+            None => { tc.dense(crate::tc::MX8, self.head8.0, self.head8.1, 1.0, h, D, b.logits.ptr, VOCAB, VOCAB, D, count, 4 * self.mmax, self.skp.ptr, &self.s)?; SCREEN_SLACK }
+        };
+        b.cut.upload(&cut.iter().map(|c| c + slack).collect::<Vec<f32>>())?;
         let (lg, n, cutp, cap, ids, cnt, cl, ow) = (b.logits.ptr, VOCAB as i32, b.cut.ptr, SCREEN_CAP as i32, b.cids.ptr, b.ccnt.ptr, b.clog.ptr, self.out_w);
         self.l("nm_screen", (count as u32, 1), 1024, &mut args![lg, n, cutp, cap, ids, cnt])?;
         self.s.sync()?;
@@ -937,6 +953,8 @@ impl Nemo {
         let nv = self.draft_vocab;
         match (&self.tc, self.head8) {
             // the FP8 copy of the head is exact enough for drafting (drafts are verified against the exact head)
+            (Some(tc), _) if self.head4.is_some() && count < TC_MIN =>
+                { let (c, sc, g) = self.head4.as_ref().unwrap(); tc.dense(crate::tc::FP4, c.ptr, sc.ptr, *g, self.b.hm.ptr, D, self.b.logits.ptr, nv, nv, D, count, 4 * self.mmax, self.skp.ptr, &self.s)? }
             (Some(tc), (c, sc)) if c != 0 && count < TC_MIN && env_bool("NEMO_DRAFT_FP8", true) =>
                 tc.dense(crate::tc::MX8, c, sc, 1.0, self.b.hm.ptr, D, self.b.logits.ptr, nv, nv, D, count, 4 * self.mmax, self.skp.ptr, &self.s)?,
             _ => self.gemm(self.out_w, self.b.hm.ptr, D, self.b.logits.ptr, nv, false, nv, D, count)?,
@@ -1062,7 +1080,9 @@ pub fn cli_selftest(dir: &str, ids: &str) -> R<()> {
 pub fn cli_bench(dir: &str) -> R<()> {
     let nr = env_usize("NEMO_BENCH_ROWS", 256);
     let mut n = Nemo::load(dir, 1, 8192, nr)?;
-    let toks: Vec<u32> = (0..nr as u32).map(|i| 1000 + (i * 7919) % 200000).collect();
+    // NEMO_BENCH_IDS=<file of token ids>: real text for the prefill and the profiled passes (else synthetic ids)
+    let real: Vec<u32> = std::env::var("NEMO_BENCH_IDS").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| parse_ids(&t.replace('\n', " "))).unwrap_or_default();
+    let toks: Vec<u32> = (0..nr as u32).map(|i| real.get(i as usize).copied().unwrap_or(1000 + (i * 7919) % 200000)).collect();
     let rows: Vec<Row> = toks.iter().enumerate().map(|(i, &t)| Row { slot: 0, tok: t, pos: i }).collect();
     let t0 = Instant::now(); n.forward(&rows)?; let dt = t0.elapsed().as_secs_f64();
     println!("prefill {nr} rows: {:.3} s ({:.0} tok/s)", dt, nr as f64 / dt);
@@ -1076,16 +1096,24 @@ pub fn cli_bench(dir: &str) -> R<()> {
         Ok(())
     };
     time("decode 1 row", &mut n, &mut |n, _| { let p = n.slots[0].len; n.forward(&[Row { slot: 0, tok: 5000, pos: p }])?; Ok(1) })?; show(&n, "1 row");
-    for (rows, tag) in [(1usize, "1 row"), (4, "4 rows")] {
+    for (rows, tag) in [(1usize, "1 row"), (3, "3 rows"), (4, "4 rows")] {
         let _ = n.kprof_take()?;
         let it = 5;
         for _ in 0..it {
             let p0 = n.slots[0].len;
-            let r: Vec<Row> = (0..rows).map(|k| Row { slot: 0, tok: 5000 + k as u32, pos: p0 + k }).collect();
+            let r: Vec<Row> = (0..rows).map(|k| Row { slot: 0, tok: real.get(p0 + k).copied().unwrap_or(5000 + k as u32), pos: p0 + k }).collect();
             if rows == 1 { n.forward(&r)?; } else { n.forward_spec(&r)?; n.commit(0, rows, rows)?; }
         }
         let v = n.kprof_take()?;
         if v.is_empty() { break; }
+        let (ml, me) = n.kexp.replace((0, 0));
+        if ml > 0 {
+            let per = me as f64 / ml as f64;
+            let gb = per * 28.0 * (4096.0 * 384.0 + 4096.0 * 24.0) / 1e9;      // one stage's weight bytes per pass
+            let t1: f64 = v.iter().filter(|x| x.0.starts_with("nm_dx1") || x.0.starts_with("nm_dexp1")).map(|x| x.2).sum::<f64>() / it as f64;
+            let t2: f64 = v.iter().filter(|x| x.0.starts_with("nm_dx2") || x.0.starts_with("nm_dexp2")).map(|x| x.2).sum::<f64>() / it as f64;
+            println!("--- {tag}: {per:.1} distinct experts per MoE layer; per stage {gb:.2} GB -> stage 1 {:.0} GB/s, stage 2 {:.0} GB/s", gb / t1 * 1e3, gb / t2 * 1e3);
+        }
         let tot: f64 = v.iter().map(|x| x.2).sum::<f64>() / it as f64;
         println!("--- kernel GPU time per {tag} pass: {tot:.2} ms in {} launches", v.iter().map(|x| x.1).sum::<usize>() / it);
         for (nm, c, t) in v.iter().take(40) { println!("  {:>7.3} ms {:5.1}%  x{:<4} {nm}", t / it as f64, 100.0 * t / it as f64 / tot, c / it); }
@@ -1187,5 +1215,49 @@ pub fn cli_gemm_bench(dir: &str) -> R<()> {
             println!("{name:24} {nn:6} x {k:6} {:5}  {us:8.1} us  {:6.1} GB/s", if fp8(w) { "FP8" } else { "BF16" }, bytes as f64 / us / 1e3);
         }
     }
+    Ok(())
+}
+
+/// nemo-head-err <model dir> <ids file>: worst-case error of the FP8 and NVFP4 head copies against the exact BF16 head, over
+/// the next-token logits of real text, for tokens within 15 logits of the top (the ones a screen must never miss).
+pub fn cli_head_err(dir: &str, ids_path: &str) -> R<()> {
+    std::env::set_var("NEMO_HEAD4", "1");
+    let ids = parse_ids(&std::fs::read_to_string(ids_path)?.replace('\n', " "));
+    let n_rows = env_usize("NEMO_HEADERR_ROWS", 1024).min(ids.len());
+    let mut n = Nemo::load(dir, 1, n_rows.max(4096), 16)?;
+    let (mut e8, mut e4, mut rows) = (0f32, 0f32, 0usize);
+    let mut hist4 = vec![0usize; 12];
+    let mut pos = 0;
+    while pos + 16 <= n_rows {
+        let r: Vec<Row> = (0..16).map(|k| Row { slot: 0, tok: ids[pos + k], pos: pos + k }).collect();
+        n.forward(&r)?;
+        let mut r0 = 0;
+        while r0 < 16 {
+            let c = n.lmax.min(16 - r0);
+            let exact = n.logits(r0, c)?;
+            let h = n.b.hfin.ptr + (r0 * D * 2) as u64;
+            let tcr = n.tc.as_ref().unwrap();
+            tcr.dense(crate::tc::MX8, n.head8.0, n.head8.1, 1.0, h, D, n.b.logits.ptr, VOCAB, VOCAB, D, c, 4 * n.mmax, n.skp.ptr, &n.s)?; n.s.sync()?;
+            let l8: Vec<f32> = n.b.logits.download(c * VOCAB)?;
+            let (cc, sc, g) = n.head4.as_ref().unwrap();
+            tcr.dense(crate::tc::FP4, cc.ptr, sc.ptr, *g, h, D, n.b.logits.ptr, VOCAB, VOCAB, D, c, 4 * n.mmax, n.skp.ptr, &n.s)?; n.s.sync()?;
+            let l4: Vec<f32> = n.b.logits.download(c * VOCAB)?;
+            for k in 0..c {
+                let ex = &exact[k * VOCAB..(k + 1) * VOCAB];
+                let top = ex.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                for v in 0..VOCAB {
+                    if top - ex[v] > 15.0 { continue; }
+                    let d8 = (l8[k * VOCAB + v] - ex[v]).abs(); let d4 = (l4[k * VOCAB + v] - ex[v]).abs();
+                    e8 = e8.max(d8); e4 = e4.max(d4);
+                    hist4[((d4 * 2.0) as usize).min(11)] += 1;
+                }
+                rows += 1;
+            }
+            r0 += c;
+        }
+        pos += 16;
+    }
+    println!("rows {rows}: max |FP8 - exact| {e8:.3}, max |NVFP4 - exact| {e4:.3} (tokens within 15 of the top)");
+    println!("NVFP4 error histogram (0.5-logit bins): {:?}", hist4);
     Ok(())
 }

@@ -905,7 +905,9 @@ __device__ __forceinline__ float2 fp4x2f(uint32_t byte) {
     const __half2_raw h = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)byte, __NV_E2M1);
     return __half22float2(*reinterpret_cast<const __half2*>(&h));
 }
-// 16 packed bytes (32 weights) . 32 bf16 activations (4 x uint4), weights scaled by sc
+// 16 packed bytes (32 weights) . 32 bf16 activations (4 x uint4), weights scaled by sc.
+// NEMO_DOT_PRESCALE (compile-time, default on): the block scale is a power of two, so it is applied once to the sum
+// (bit-identical to scaling each weight, barring under/overflow) instead of once per weight.
 __device__ __forceinline__ float dot32(const uint4 w, float sc, const uint4* x) {
     const uint32_t ww[4] = {w.x, w.y, w.z, w.w};
     float acc = 0.f;
@@ -916,11 +918,26 @@ __device__ __forceinline__ float dot32(const uint4 w, float sc, const uint4* x) 
 #pragma unroll
         for (int b = 0; b < 4; b++) {
             const float2 f = fp4x2f((ww[q] >> (8 * b)) & 0xFFu);
+#ifdef NEMO_NO_PRESCALE
             acc += f.x * sc * __uint_as_float(xx[b] << 16);
             acc += f.y * sc * __uint_as_float(xx[b] & 0xFFFF0000u);
+#else
+            acc += f.x * __uint_as_float(xx[b] << 16);
+            acc += f.y * __uint_as_float(xx[b] & 0xFFFF0000u);
+#endif
         }
     }
+#ifdef NEMO_NO_PRESCALE
     return acc;
+#else
+    return acc * sc;
+#endif
+}
+// weight load that bypasses L1 (weights are read once; keep L1 for the activations)
+__device__ __forceinline__ uint4 ldw(const void* p) {
+    uint4 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
 }
 // stage 1 (768 -> 4096) for the pairs of entry blockIdx.y; block = 128 output rows: thread (sub = tid & 7, rg = tid >> 3)
 // owns 3 x 16 B of rows rg + 32 j, j < 4 (12 loads in flight). Output act() rounded to bf16 and, if snap, FP8-snapped per
@@ -939,7 +956,7 @@ __device__ __forceinline__ void nm_dx1_impl(const ExpTab* __restrict__ tab, cons
         const int n = n0 + 32 * j + rg;
         const uint4* w = reinterpret_cast<const uint4*>(t.w1 + (size_t)n * 384) + sub * 3;
 #pragma unroll
-        for (int i = 0; i < 3; i++) wq[j][i] = w[i];
+        for (int i = 0; i < 3; i++) wq[j][i] = ldw(w + i);
     }
 #pragma unroll
     for (int j = 0; j < RW; j++) {
@@ -1008,7 +1025,7 @@ extern "C" __global__ void __launch_bounds__(256) nm_dx2(const ExpTab* __restric
     for (int j = 0; j < 2; j++) {
         const uint4* w = reinterpret_cast<const uint4*>(t.w2 + (size_t)(n0 + j) * 2048);
 #pragma unroll
-        for (int i = 0; i < 4; i++) wq[j][i] = w[lane + 32 * i];
+        for (int i = 0; i < 4; i++) wq[j][i] = ldw(w + lane + 32 * i);
     }
 #pragma unroll
     for (int j = 0; j < 2; j++)
@@ -1196,16 +1213,28 @@ extern "C" __global__ void __launch_bounds__(256) nm_gemv768(const bf16* __restr
 
 // residual write (as nm_write) fused with up to two following stream reads (as nm_read / nm_read2) of the new state.
 struct RdDesc { const bf16* W; bf16* Y; float a0, a1, a2; int snap; };
-extern "C" __global__ void nm_write_read(bf16* __restrict__ R, const bf16* __restrict__ U, int ldu, const bf16* __restrict__ U2, int ldu2,
+// deterministic block sum (any blockDim that is a multiple of 32, <= 1024): warp shuffles, then warp 0 adds the partials in order
+__device__ __forceinline__ float block_sum_det(float v, float* wpart) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) wpart[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int q = 0; q < (int)(blockDim.x >> 5); q++) t += wpart[q];
+    __syncthreads();
+    return t;
+}
+extern "C" __global__ void __launch_bounds__(1024) nm_write_read(bf16* __restrict__ R, const bf16* __restrict__ U, int ldu, const bf16* __restrict__ U2, int ldu2,
                                          float w0, float w1, float w2, float r0, float r1, float r2, int nrd, RdDesc d0, RdDesc d1) { PDL_ENTRY
-    __shared__ float part[256]; __shared__ float rs;
+    // block of 1024 threads per row: thread owns elements tid + 1024 c (c < 3)
+    __shared__ float wpart[32];
     bf16* r = R + (size_t)blockIdx.x * 9216;
     const bf16* u = U + (size_t)blockIdx.x * ldu;
     const bf16* u2 = U2 ? U2 + (size_t)blockIdx.x * ldu2 : nullptr;
-    float n0[12], n1[12], n2[12];
+    float n0[3], n1[3], n2[3];
 #pragma unroll
-    for (int c = 0; c < 12; c++) {
-        const int i = threadIdx.x + 256 * c;
+    for (int c = 0; c < 3; c++) {
+        const int i = threadIdx.x + 1024 * c;
         float v = B2F(u[i]); if (u2) v += B2F(u2[i]);
         const bf16 x0 = F2B(v * w0 + B2F(r[i]) * r0), x1 = F2B(v * w1 + B2F(r[3072 + i]) * r1), x2 = F2B(v * w2 + B2F(r[6144 + i]) * r2);
         r[i] = x0; r[3072 + i] = x1; r[6144 + i] = x2;
@@ -1213,19 +1242,17 @@ extern "C" __global__ void nm_write_read(bf16* __restrict__ R, const bf16* __res
     }
     for (int k = 0; k < nrd; k++) {
         const RdDesc d = k ? d1 : d0;
-        float mx[12]; float sq = 0.f;
+        float mx[3]; float sq = 0.f;
 #pragma unroll
-        for (int c = 0; c < 12; c++) {
+        for (int c = 0; c < 3; c++) {
             float v = d.a0 * n0[c]; v += d.a1 * n1[c]; v += d.a2 * n2[c];
             v = B2F(F2B(v)); mx[c] = v; sq += v * v;
         }
-        part[threadIdx.x] = sq; __syncthreads();
-        if (threadIdx.x == 0) rs = 1.0f / sqrtf(serial_sum(part, blockDim.x) / 3072.0f + 1e-5f);
-        __syncthreads();
+        const float rs = 1.0f / sqrtf(block_sum_det(sq, wpart) / 3072.0f + 1e-5f);
         bf16* y = d.Y + (size_t)blockIdx.x * 3072;
 #pragma unroll
-        for (int c = 0; c < 12; c++) {
-            const int i = threadIdx.x + 256 * c;
+        for (int c = 0; c < 3; c++) {
+            const int i = threadIdx.x + 1024 * c;
             float v = B2F(F2B(mx[c] * rs * B2F(d.W[i])));
             if (d.snap) {
                 float am = fabsf(v);
@@ -1236,7 +1263,6 @@ extern "C" __global__ void nm_write_read(bf16* __restrict__ R, const bf16* __res
             }
             y[i] = F2B(v);
         }
-        __syncthreads();
     }
 }
 // stage 1 variant: L lanes per output row, each owning 24/L x 16 B (more bytes in flight per thread), 256/L rows per block.
@@ -1299,3 +1325,98 @@ __device__ __forceinline__ void nm_dx1b_impl(const ExpTab* __restrict__ tab, con
 }
 extern "C" __global__ void __launch_bounds__(256) nm_dx1_l4(const ExpTab* tab, const int* ent, const int* prs, const int* nexp, const bf16* Z, bf16* A, int snap) { PDL_ENTRY nm_dx1b_impl<4>(tab, ent, prs, nexp, Z, A, snap); }
 extern "C" __global__ void __launch_bounds__(256) nm_dx1_l2(const ExpTab* tab, const int* ent, const int* prs, const int* nexp, const bf16* Z, bf16* A, int snap) { PDL_ENTRY nm_dx1b_impl<2>(tab, ent, prs, nexp, Z, A, snap); }
+// stage 1, coalesced: warp w of the block owns 4 consecutive output rows (4 x 384 B = 96 x 16 B, contiguous); lane l loads
+// pieces u = l + 32 i (i < 3), i.e. one contiguous 512 B run per load instruction. A block = 32 rows = one FP8 snap group.
+// grid (128, P), block 256; blocks past nexp exit.
+template <int RPW>
+__device__ __forceinline__ void nm_dx1c_impl(const ExpTab* __restrict__ tab, const int* __restrict__ ent, const int* __restrict__ prs,
+                                                           const int* __restrict__ nexp, const bf16* __restrict__ Z, bf16* __restrict__ A, int snap) {
+    constexpr int NL = 3 * RPW / 4, NR = 8 * RPW;      // loads per lane, rows per block
+    __shared__ float val[4][NR];
+    if ((int)blockIdx.y >= *nexp) return;
+    const int e = ent[3 * blockIdx.y], st = ent[3 * blockIdx.y + 1], cnt = ent[3 * blockIdx.y + 2];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, n0 = blockIdx.x * NR, r0 = n0 + RPW * w;
+    const ExpTab t = tab[e];
+    const uint4* wb = reinterpret_cast<const uint4*>(t.w1 + (size_t)r0 * 384);
+    const uint8_t* sb = t.s1 + (size_t)r0 * 24;
+    uint4 wq[NL]; float sc[NL]; int rr[NL], cc_[NL];
+#pragma unroll
+    for (int i = 0; i < NL; i++) { const int u = lane + 32 * i; wq[i] = ldw(wb + u); rr[i] = u / 24; cc_[i] = u % 24; }
+#pragma unroll
+    for (int i = 0; i < NL; i++) sc[i] = __uint_as_float((uint32_t)sb[lane + 32 * i] << 23);
+    for (int c0 = 0; c0 < cnt; c0 += 4) {
+        const int cc = min(4, cnt - c0);
+        float acc[4][RPW];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+#pragma unroll
+            for (int r = 0; r < RPW; r++) acc[c][r] = 0.f;
+            if (c >= cc) continue;
+            const uint4* x = reinterpret_cast<const uint4*>(Z + (size_t)(prs[st + c0 + c] / 10) * 768);
+#pragma unroll
+            for (int i = 0; i < NL; i++) {
+                uint4 xv[4];
+#pragma unroll
+                for (int q = 0; q < 4; q++) xv[q] = x[cc_[i] * 4 + q];
+                const float d = dot32(wq[i], sc[i], xv);
+#pragma unroll
+                for (int r = 0; r < RPW; r++) if (rr[i] == r) acc[c][r] += d;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < 4; c++)
+#pragma unroll
+            for (int r = 0; r < RPW; r++) {
+                float v = acc[c][r];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                const float cl = fmaxf(0.f, 16.0f * tanhf(v * 0.0625f));
+                if (lane == 0) val[c][RPW * w + r] = B2F(F2B(cl * cl));
+            }
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < 4 * NR; idx += blockDim.x) {
+            const int c = idx / NR, r = idx % NR;
+            if (c < cc) {
+                float v = val[c][r];
+                if (snap) {
+                    float am = fabsf(v);
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    const float s2 = pow2_ceil(am * (1.0f / 448.0f));
+                    v = s2 == 0.f ? 0.f : e4m3_snap(v * (1.0f / s2)) * s2;
+                }
+                A[(size_t)prs[st + c0 + c] * 4096 + n0 + r] = F2B(v);
+            }
+        }
+        __syncthreads();
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) nm_dx1c(const ExpTab* tab, const int* ent, const int* prs, const int* nexp, const bf16* Z, bf16* A, int snap) { PDL_ENTRY nm_dx1c_impl<4>(tab, ent, prs, nexp, Z, A, snap); }
+extern "C" __global__ void __launch_bounds__(256) nm_dx1c8(const ExpTab* tab, const int* ent, const int* prs, const int* nexp, const bf16* Z, bf16* A, int snap) { PDL_ENTRY nm_dx1c_impl<8>(tab, ent, prs, nexp, Z, A, snap); }
+// parallel nm_group: same output (entries by ascending expert, pairs ascending within an expert).  grid 1, block 512, P <= 2048
+extern "C" __global__ void __launch_bounds__(512) nm_group2(const int* __restrict__ ids, int P, int* __restrict__ ent, int* __restrict__ prs, int* __restrict__ nexp) { PDL_ENTRY
+    __shared__ int cnt[512], off[512], eidx[512], sid[2048]; __shared__ int wsum[2][16];
+    const int e = threadIdx.x, lane = e & 31, w = e >> 5;
+    cnt[e] = 0;
+    for (int p = e; p < P; p += 512) sid[p] = ids[p];
+    __syncthreads();
+    for (int p = e; p < P; p += 512) atomicAdd(&cnt[sid[p]], 1);
+    __syncthreads();
+    // exclusive scans over experts: pair offsets and entry index
+    int c = cnt[e], f = c > 0, sc = c, sf = f;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) { const int a = __shfl_up_sync(0xffffffffu, sc, d), b = __shfl_up_sync(0xffffffffu, sf, d); if (lane >= d) { sc += a; sf += b; } }
+    if (lane == 31) { wsum[0][w] = sc; wsum[1][w] = sf; }
+    __syncthreads();
+    int pc = 0, pf = 0;
+    for (int q = 0; q < w; q++) { pc += wsum[0][q]; pf += wsum[1][q]; }
+    off[e] = pc + sc - c; eidx[e] = pf + sf - f;
+    if (f) { ent[3 * eidx[e]] = e; ent[3 * eidx[e] + 1] = off[e]; ent[3 * eidx[e] + 2] = c; }
+    if (e == 511) *nexp = pf + sf;
+    __syncthreads();
+    for (int p = e; p < P; p += 512) {
+        const int x = sid[p]; int rank = 0;
+        for (int q = 0; q < p; q++) rank += sid[q] == x;
+        prs[off[x] + rank] = p;
+    }
+}

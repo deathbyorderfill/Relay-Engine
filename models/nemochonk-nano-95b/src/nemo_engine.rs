@@ -155,6 +155,21 @@ fn draft_max() -> usize { static V: std::sync::OnceLock<usize> = std::sync::Once
 /// NEMO_DRAFT_CONF: minimum cumulative draft probability for a draft token to be verified (0 = always draft all)
 fn draft_conf() -> f32 { static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("NEMO_DRAFT_CONF").ok().and_then(|x| x.parse().ok()).unwrap_or(0.2)) }
 
+/// NEMO_RTIME=1: average wall time of each phase of a verify step, printed every 200 steps (each phase ends synced)
+fn rtime(rows: usize, t: [f64; 5]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NEMO_RTIME").map(|x| x != "0").unwrap_or(false)) { return; }
+    static ACC: Mutex<(u64, u64, [f64; 5])> = Mutex::new((0, 0, [0.0; 5]));
+    let mut a = ACC.lock().unwrap();
+    a.0 += 1; a.1 += rows as u64; for i in 0..5 { a.2[i] += t[i]; }
+    if a.0 % 200 == 0 {
+        let n = a.0 as f64; let tot: f64 = a.2.iter().sum();
+        eprintln!("rtime over {} steps ({:.2} rows/step): forward {:.2} ms | head+candidates {:.2} | host sample+commit {:.2} | mtp catch-up {:.2} | draft chain {:.2} | total {:.2} ms",
+            a.0, a.1 as f64 / n, 1e3 * a.2[0] / n, 1e3 * a.2[1] / n, 1e3 * a.2[2] / n, 1e3 * a.2[3] / n, 1e3 * a.2[4] / n, 1e3 * tot / n);
+        *a = (0, 0, [0.0; 5]);
+    }
+}
+
 fn common_prefix(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
 
 fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
@@ -249,9 +264,13 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
                 first.push(rows.len()); width.push(w);
                 for k in 0..w { rows.push(Row { slot: s.slot, tok: if k == 0 { s.next.unwrap() } else { s.drafts[k - 1] }, pos: len + k }); }
             }
+            let t_a = Instant::now();
             m.forward_spec(&rows)?;
+            let t_b = Instant::now();
             let cuts: Vec<Option<f32>> = dec.iter().zip(&width).flat_map(|(&i, &w)| std::iter::repeat(cut_of(&seqs[i].job.r)).take(w)).collect();
             let lg = dists(&m, 0, &cuts)?;
+            let t_c = Instant::now();
+            let mut t_mtp = 0f64;
             let mut again: Vec<(usize, usize)> = vec![];        // (seq, row of its last accepted hidden state)
             let mut ended: Vec<usize> = vec![];
             for (g, &i) in dec.iter().enumerate() {
@@ -272,11 +291,16 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
                 if m.has_mtp() && acc > 1 {
                     let base = m.slots[s.slot].len - acc;
                     let mr: Vec<Row> = (0..acc - 1).map(|k| Row { slot: s.slot, tok: s.drafts[k], pos: base + k }).collect();
+                    let t0 = Instant::now();
                     m.mtp(&mr, false, &(f..f + acc - 1).collect::<Vec<_>>())?;
+                    t_mtp += t0.elapsed().as_secs_f64();
                 }
                 again.push((i, f + acc - 1));
             }
+            let t_d = Instant::now();
             draft(&mut m, &mut seqs, &again)?;
+            let t_e = Instant::now();
+            rtime(rows.len(), [(t_b - t_a).as_secs_f64(), (t_c - t_b).as_secs_f64(), (t_d - t_c).as_secs_f64() - t_mtp, t_mtp, (t_e - t_d).as_secs_f64()]);
             ended.sort_unstable_by(|a, b| b.cmp(a));
             for i in ended { finish(seqs.swap_remove(i), &mut hist); }
         }
