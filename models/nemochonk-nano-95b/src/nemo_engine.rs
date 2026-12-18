@@ -1,0 +1,284 @@
+//! Serving engine for NemoChonk on `nemo::Nemo`: request queue, sequence slots with prompt-prefix reuse, batched decode
+//! with the model's own 3-token MTP drafts (speculative decoding with exact verification), sampling.
+//! Scheduling: per pass either one prefill chunk of one sequence, or one verify step for every decoding sequence.
+use crate::nemo::{Nemo, Row, SNAP, VOCAB};
+use crate::server::{Engine, GenRequest, GenStats};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+type R<T> = Result<T, Box<dyn std::error::Error>>;
+
+enum Ev { Tok(u32), Done(GenStats), Err(String) }
+struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool> }
+pub struct NemoEngine { tx: Mutex<Sender<Job>> }
+
+fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 { let mut x = self.0; x ^= x << 13; x ^= x >> 7; x ^= x << 17; self.0 = x; x }
+    fn unif(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 }
+}
+
+/// temperature -> softmax -> min_p -> top_k -> top_p -> sample over (token, logit) candidates.  temperature <= 0 is greedy.
+/// The candidate list must hold every token within `cut_of` of the best one; anything else in it is ignored.
+fn sample(c: &[(u32, f32)], temperature: f32, top_p: f32, top_k: usize, min_p: f32, rng: &mut Rng) -> u32 {
+    let (mut bi, mut bv) = (0u32, f32::NEG_INFINITY);
+    for &(i, v) in c { if v > bv || (v == bv && i < bi) { bv = v; bi = i; } }
+    if temperature <= 0.0 { return bi; }
+    let cut = (if min_p > 0.0 { min_p.max(1e-9) } else { 1e-9f32 }).ln() * temperature;
+    let mut c: Vec<(u32, f64)> = c.iter().filter(|x| x.1 - bv >= cut).map(|&(i, v)| (i, (((v - bv) / temperature) as f64).exp())).collect();
+    c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+    if top_k > 0 { c.truncate(top_k); }
+    if top_p < 1.0 {
+        let tot: f64 = c.iter().map(|x| x.1).sum();
+        let (mut acc, mut keep) = (0.0, c.len());
+        for (i, x) in c.iter().enumerate() { acc += x.1; if acc >= top_p as f64 * tot { keep = i + 1; break; } }
+        c.truncate(keep);
+    }
+    let tot: f64 = c.iter().map(|x| x.1).sum();
+    let mut u = rng.unif() * tot;
+    for &(i, p) in &c { u -= p; if u <= 0.0 { return i; } }
+    c.last().map(|x| x.0).unwrap_or(bi)
+}
+/// how far below the best logit a token can be and still be sampled; None = no bound (full distribution needed)
+fn cut_of(r: &GenRequest) -> Option<f32> {
+    if r.temperature <= 0.0 { Some(0.0) } else if r.min_p > 0.0 { Some(-(r.min_p.max(1e-9)).ln() * r.temperature) } else { None }
+}
+/// Next-token candidates with exact logits for rows [first, first + cuts.len()) of the last backbone pass: the screened
+/// head when every row has a cut, else (or on candidate overflow) the full head.
+fn dists(m: &Nemo, first: usize, cuts: &[Option<f32>]) -> R<Vec<Vec<(u32, f32)>>> {
+    if cuts.iter().all(|c| c.is_some()) {
+        if let Some(d) = m.candidates(first, &cuts.iter().map(|c| c.unwrap()).collect::<Vec<_>>())? { return Ok(d); }
+    }
+    let lg = m.logits(first, cuts.len())?;
+    Ok((0..cuts.len()).map(|r| {
+        let l = &lg[r * VOCAB..(r + 1) * VOCAB];
+        let bv = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        // without a cut keep everything within 40 logits of the best (probability ratio below 1e-17 at temperature 1)
+        l.iter().enumerate().filter(|(_, &v)| bv - v <= cuts[r].unwrap_or(40.0)).map(|(i, &v)| (i as u32, v)).collect()
+    }).collect())
+}
+
+struct Seq {
+    job: Job, t0: Instant, slot: usize, fed: usize, gen: usize, rng: Rng, t_first: Option<Instant>, cached: usize,
+    /// sampled, already sent, not yet run through the backbone; `drafts` are the MTP guesses for the tokens after it
+    next: Option<u32>, drafts: Vec<u32>,
+    /// resumed exactly at the slot's checkpoint: its last hidden state is row 0 of the backbone output until sampled
+    at_ck: bool, rounds: u64, drafted: u64, accepted: u64,
+}
+/// what a slot's checkpoint (the state at the end of its last prompt) holds
+#[derive(Default)]
+struct Hist { ck: Vec<u32>, busy: bool, salt: u64, used: u64 }
+
+impl NemoEngine {
+    pub fn start(dir: &str) -> Result<NemoEngine, String> {
+        let (tx, rx) = channel::<Job>();
+        let (rtx, rrx) = channel::<Result<(), String>>();
+        let dir = dir.to_string();
+        std::thread::spawn(move || {
+            let (nslot, maxpos, mmax) = (env_usize("NEMO_SLOTS", 4), env_usize("NEMO_MAXPOS", 131072), env_usize("NEMO_MMAX", 1024));
+            let m = match Nemo::load(&dir, nslot, maxpos, mmax) { Ok(m) => m, Err(e) => { let _ = rtx.send(Err(e.to_string())); return; } };
+            let _ = rtx.send(Ok(()));
+            if let Err(e) = run(m, rx) { eprintln!("nemo: engine loop died: {e}"); std::process::exit(1); }
+        });
+        rrx.recv().map_err(|e| e.to_string())??;
+        Ok(NemoEngine { tx: Mutex::new(tx) })
+    }
+}
+
+impl Engine for NemoEngine {
+    fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
+        let (otx, orx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone() }).map_err(|_| "engine stopped".to_string())?;
+        let mut open = true;
+        loop {
+            match orx.recv() {
+                Ok(Ev::Tok(t)) => { if open && !emit(t) { open = false; cancel.store(true, Ordering::Relaxed); } }
+                Ok(Ev::Done(s)) => return Ok(s),
+                Ok(Ev::Err(e)) => return Err(e),
+                Err(_) => return Err("engine dropped the request".into()),
+            }
+        }
+    }
+}
+
+fn finish(s: Seq, hist: &mut [Hist]) {
+    hist[s.slot].busy = false;
+    let now = Instant::now();
+    let tf = s.t_first.unwrap_or(now);
+    let _ = s.job.out.send(Ev::Done(GenStats { prefill_s: (tf - s.t0).as_secs_f64(), decode_s: (now - tf).as_secs_f64(), rounds: s.rounds, drafted: s.drafted, accepted: s.accepted, cached: s.cached as u64 }));
+}
+
+/// Send token `t` of sequence `s`; false when the sequence must end here (stop token or token budget).
+fn send(s: &mut Seq, t: u32) -> bool {
+    if s.t_first.is_none() { s.t_first = Some(Instant::now()); }
+    s.gen += 1;
+    let _ = s.job.out.send(Ev::Tok(t));
+    !(s.job.r.stop_ids.contains(&t) || s.gen >= s.job.r.max_tokens)
+}
+fn draw(s: &mut Seq, c: &[(u32, f32)]) -> u32 { let r = &s.job.r; sample(c, r.temperature, r.top_p, r.top_k, r.min_p, &mut s.rng) }
+
+/// MTP draft chain for the sequences in `who` = (seq index, row of its last hidden state in the backbone output). Each has
+/// `next` set. Also writes the MTP head's cache entry for that position. Fills `drafts` (as many as fit the context).
+fn draft(m: &mut Nemo, seqs: &mut [Seq], who: &[(usize, usize)]) -> R<()> {
+    if !m.has_mtp() || who.is_empty() { return Ok(()); }
+    for &(i, _) in who { seqs[i].drafts.clear(); }
+    let mut rows: Vec<Row> = who.iter().map(|&(i, _)| Row { slot: seqs[i].slot, tok: seqs[i].next.unwrap(), pos: m.slots[seqs[i].slot].len - 1 }).collect();
+    let mut src: Vec<usize> = who.iter().map(|&(_, r)| r).collect();
+    let mut live: Vec<usize> = who.iter().map(|&(i, _)| i).collect();
+    // a draft is only worth a verify row while the chain so far is likely enough to be accepted
+    let conf = draft_conf();
+    let mut cum: Vec<f32> = vec![1.0; live.len()];
+    for step in 0..draft_max() {
+        m.mtp(&rows, step > 0, &src)?;
+        let d = m.draft_tokens(rows.len())?;
+        let (mut nrows, mut nsrc, mut nlive, mut ncum) = (vec![], vec![], vec![], vec![]);
+        for (k, &i) in live.iter().enumerate() {
+            let c = cum[k] * d[k].1;
+            if c < conf { continue; }
+            seqs[i].drafts.push(d[k].0);
+            // another step only while the drafted position stays inside the context
+            if rows[k].pos + 2 + 1 < m.maxpos { nrows.push(Row { slot: rows[k].slot, tok: d[k].0, pos: rows[k].pos + 1 }); nsrc.push(k); nlive.push(i); ncum.push(c); }
+        }
+        cum = ncum;
+        if nrows.is_empty() { break; }
+        rows = nrows; src = nsrc; live = nlive;
+    }
+    Ok(())
+}
+
+/// NEMO_DRAFT_MAX: longest MTP draft chain (<= SNAP)
+fn draft_max() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| env_usize("NEMO_DRAFT_MAX", 3).clamp(1, SNAP)) }
+/// NEMO_DRAFT_CONF: minimum cumulative draft probability for a draft token to be verified (0 = always draft all)
+fn draft_conf() -> f32 { static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("NEMO_DRAFT_CONF").ok().and_then(|x| x.parse().ok()).unwrap_or(0.2)) }
+
+fn common_prefix(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
+
+fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
+    let nslot = m.slots.len();
+    let mut hist: Vec<Hist> = (0..nslot).map(|_| Hist::default()).collect();
+    let mut seqs: Vec<Seq> = vec![];
+    let mut waiting: std::collections::VecDeque<Job> = Default::default();
+    let mut clock = 0u64;
+    let mut prefill_turn = true;
+    loop {
+        // intake
+        loop {
+            let j = if seqs.is_empty() && waiting.is_empty() { match rx.recv() { Ok(j) => j, Err(_) => return Ok(()) } }
+                    else { match rx.try_recv() { Ok(j) => j, Err(TryRecvError::Empty) => break, Err(TryRecvError::Disconnected) => return Ok(()) } };
+            waiting.push_back(j);
+        }
+        // a sequence resumed at its checkpoint owns row 0 of the backbone output until it is handled: admit nothing meanwhile
+        while !seqs.iter().any(|s| s.at_ck) {
+            let Some(j) = waiting.front() else { break };
+            if j.cancel.load(Ordering::Relaxed) { waiting.pop_front(); continue; }
+            let p = &j.r.prompt;
+            if p.is_empty() || p.len() + 2 > m.maxpos {
+                let j = waiting.pop_front().unwrap();
+                let _ = j.out.send(Ev::Err(format!("prompt of {} tokens does not fit the {}-token context", j.r.prompt.len(), m.maxpos)));
+                continue;
+            }
+            // best free slot: the longest checkpoint that is a prefix of the prompt, then the least recently used
+            let mut best: Option<(usize, usize)> = None;
+            for (si, h) in hist.iter().enumerate().filter(|(_, h)| !h.busy) {
+                let n = if h.salt == j.r.salt && !h.ck.is_empty() && h.ck.len() <= p.len() && common_prefix(&h.ck, p) == h.ck.len() { h.ck.len() } else { 0 };
+                if best.map_or(true, |(bs, bn)| n > bn || (n == bn && h.used < hist[bs].used)) { best = Some((si, n)); }
+            }
+            let Some((si, n)) = best else { break };
+            let j = waiting.pop_front().unwrap();
+            let h = &mut hist[si];
+            if n == 0 { m.reset_slot(si)?; h.ck.clear(); } else { m.restore(si)?; }
+            clock += 1; h.busy = true; h.salt = j.r.salt; h.used = clock;
+            let seed = j.r.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ clock.wrapping_mul(0x9E3779B97F4A7C15));
+            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![],
+                at_ck: n > 0, rounds: 0, drafted: 0, accepted: 0 });
+        }
+        if seqs.is_empty() { continue; }
+        let mut i = 0;
+        while i < seqs.len() { if seqs[i].job.cancel.load(Ordering::Relaxed) { finish(seqs.swap_remove(i), &mut hist); } else { i += 1; } }
+        if seqs.is_empty() { continue; }
+        // resumed at a checkpoint: the saved hidden state of its last token is row 0
+        if let Some(i) = seqs.iter().position(|s| s.at_ck) {
+            seqs[i].at_ck = false;
+            let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
+            if fed < plen {
+                // the prompt goes on: redo the MTP cache entry of the checkpoint's last token with its real successor
+                if m.has_mtp() { m.mtp(&[Row { slot: si, tok: seqs[i].job.r.prompt[fed], pos: fed - 1 }], false, &[0])?; }
+            } else {
+                let d = dists(&m, 0, &[cut_of(&seqs[i].job.r)])?;
+                let t = draw(&mut seqs[i], &d[0]);
+                if send(&mut seqs[i], t) { seqs[i].next = Some(t); draft(&mut m, &mut seqs, &[(i, 0)])?; } else { finish(seqs.swap_remove(i), &mut hist); }
+            }
+            continue;
+        }
+        // choose the pass: alternate between a prefill chunk and a decode step when both are waiting
+        let pf = seqs.iter().position(|s| s.fed < s.job.r.prompt.len());
+        let dec: Vec<usize> = (0..seqs.len()).filter(|&i| seqs[i].next.is_some()).collect();
+        let do_prefill = pf.is_some() && (dec.is_empty() || prefill_turn);
+        prefill_turn = !prefill_turn;
+        if do_prefill {
+            let i = pf.unwrap();
+            let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
+            let n = (plen - fed).min(m.mmax);
+            let rows: Vec<Row> = (0..n).map(|k| Row { slot: si, tok: seqs[i].job.r.prompt[fed + k], pos: fed + k }).collect();
+            m.forward(&rows)?;
+            seqs[i].fed += n;
+            let done = seqs[i].fed == plen;
+            // MTP cache for every position whose successor is a prompt token
+            let nm = if done { n - 1 } else { n };
+            if m.has_mtp() && nm > 0 {
+                let mr: Vec<Row> = (0..nm).map(|k| Row { slot: si, tok: seqs[i].job.r.prompt[fed + k + 1], pos: fed + k }).collect();
+                m.mtp(&mr, false, &(0..nm).collect::<Vec<_>>())?;
+            }
+            if done {
+                m.checkpoint(si, n - 1)?; hist[si].ck = seqs[i].job.r.prompt.clone();
+                let d = dists(&m, n - 1, &[cut_of(&seqs[i].job.r)])?;
+                let t = draw(&mut seqs[i], &d[0]);
+                if send(&mut seqs[i], t) { seqs[i].next = Some(t); draft(&mut m, &mut seqs, &[(i, n - 1)])?; } else { finish(seqs.swap_remove(i), &mut hist); }
+            }
+        } else if !dec.is_empty() {
+            // verify: per sequence the sampled token followed by its drafts
+            let (mut rows, mut first, mut width) = (vec![], vec![], vec![]);
+            for &i in &dec {
+                let s = &seqs[i];
+                let len = m.slots[s.slot].len;
+                let w = (1 + s.drafts.len()).min(m.maxpos - len).min(SNAP + 1);
+                first.push(rows.len()); width.push(w);
+                for k in 0..w { rows.push(Row { slot: s.slot, tok: if k == 0 { s.next.unwrap() } else { s.drafts[k - 1] }, pos: len + k }); }
+            }
+            m.forward_spec(&rows)?;
+            let cuts: Vec<Option<f32>> = dec.iter().zip(&width).flat_map(|(&i, &w)| std::iter::repeat(cut_of(&seqs[i].job.r)).take(w)).collect();
+            let lg = dists(&m, 0, &cuts)?;
+            let mut again: Vec<(usize, usize)> = vec![];        // (seq, row of its last accepted hidden state)
+            let mut ended: Vec<usize> = vec![];
+            for (g, &i) in dec.iter().enumerate() {
+                let (f, w) = (first[g], width[g]);
+                let s = &mut seqs[i];
+                s.rounds += 1; s.drafted += (w - 1) as u64;
+                let mut acc = 1usize;
+                let alive = loop {
+                    let t = draw(s, &lg[f + acc - 1]);
+                    let alive = send(s, t);
+                    let hit = acc < w && t == s.drafts[acc - 1];
+                    if hit { acc += 1; s.accepted += 1; }
+                    if !alive || !hit { s.next = Some(t); break alive; }
+                };
+                m.commit(s.slot, acc, w)?;
+                if !alive || m.slots[s.slot].len + 1 >= m.maxpos { ended.push(i); continue; }
+                // MTP cache entries of the newly confirmed positions (all but the last: that one is the next draft step)
+                if m.has_mtp() && acc > 1 {
+                    let base = m.slots[s.slot].len - acc;
+                    let mr: Vec<Row> = (0..acc - 1).map(|k| Row { slot: s.slot, tok: s.drafts[k], pos: base + k }).collect();
+                    m.mtp(&mr, false, &(f..f + acc - 1).collect::<Vec<_>>())?;
+                }
+                again.push((i, f + acc - 1));
+            }
+            draft(&mut m, &mut seqs, &again)?;
+            ended.sort_unstable_by(|a, b| b.cmp(a));
+            for i in ended { finish(seqs.swap_remove(i), &mut hist); }
+        }
+    }
+}
