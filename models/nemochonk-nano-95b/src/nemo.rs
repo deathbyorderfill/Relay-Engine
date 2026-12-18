@@ -67,6 +67,9 @@ pub struct Nemo {
     /// side stream for the shared expert of MoE blocks on decode passes (runs beside the routed experts; NEMO_OVERLAP),
     /// with its own split-K scratch; `side` selects it for launches
     s2: Stream, skp2: DBuf, side: std::cell::Cell<bool>, ev_fork: cuda::Event, ev_join: cuda::Event, overlap: bool,
+    /// NEMO_OVERLAP2: decode passes start the routed experts (which read only the pre-mixer state) on the side stream at the
+    /// top of each MoE block, so they run alongside the mixer; the shared expert then runs on the main stream
+    overlap2: bool,
     /// FP8 byte copies (codes, scale bytes) of the snapped MXFP8 weights, keyed by the bf16 weight pointer (decode-sized passes)
     mx8: HashMap<u64, (u64, u64)>, _mx8_bufs: Vec<DBuf>,
     /// FP8 copy of the output head (codes, scales) for the screening pass; (0, 0) = no screening
@@ -100,7 +103,7 @@ pub struct Nemo {
 }
 
 const KERNELS: &[&str] = &["nm_embed", "nm_norm", "nm_read", "nm_write", "nm_add", "nm_q8", "nm_q8w", "nm_gemm", "nm_act", "nm_route", "nm_exp1", "nm_exp2",
-    "nm_combine", "nm_gdp_conv", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_attn", "nm_idx_score", "nm_topk", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2"];
+    "nm_combine", "nm_gdp_conv", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_attn", "nm_idx_score", "nm_topk", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2", "nm_gdp_rec9"];
 
 fn env_att_dense() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| env_bool("NEMO_ATT_DENSE", true)) }
 fn mem_available_gib() -> f64 {
@@ -322,7 +325,7 @@ impl Nemo {
             eprintln!("nemo: NVFP4 head copy for screening and drafting ({:.0} MB)", (c.bytes + sc.bytes) as f64 / 1e6);
             Some((c, sc, g[0]))
         } else { None };
-        Ok(Nemo { s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true),
+        Ok(Nemo { s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
             head4, slack4: std::env::var("NEMO_SLACK4").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0), head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), pass: std::cell::Cell::new(None), dense_ctx,
             draft_vocab: env_usize("NEMO_DRAFT_VOCAB", 65536).clamp(1024, VOCAB),
             fuse: env_bool("NEMO_FUSE", true),
@@ -492,7 +495,8 @@ impl Nemo {
         let (cq, ck, cv) = (g.cq, g.ck, g.cv);
         self.l("nm_gdp_conv", (66, m as u32), 256, &mut args![u, ldu, rpos, tails, cq, ck, cv, yc])?;
         let (ab, al, db, onw, gf, gc, gs, snp, nn) = (b.ab.ptr, g.alog.ptr, g.dtb.ptr, g.onw, b.gfirst.ptr, b.gcnt.ptr, b.gstate.ptr + (gi * self.mmax * 8) as u64, if snap { b.snaps.ptr + (gi * self.mmax * 8) as u64 } else { 0u64 }, b.nn.ptr);
-        if env_bool("NEMO_REC8", true) { self.l("nm_gdp_rec8", (24, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])?; }
+        if env_bool("NEMO_REC9", true) { self.l("nm_gdp_rec9", (24, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])?; }
+        else if env_bool("NEMO_REC8", true) { self.l("nm_gdp_rec8", (24, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])?; }
         else { self.l("nm_gdp_rec", (24, ng as u32), 256, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])?; }
         if snap { let st = b.snapt.ptr + (gi * self.mmax * 8) as u64; self.l("nm_gdp_tail_snap", (66, m as u32), 256, &mut args![u, ldu, rpos, tails, st])?; }
         let gl = b.glast.ptr;
@@ -820,6 +824,15 @@ impl Nemo {
         if let Some(mo) = &self.blocks[0].moe { self.read(&mo.sc, b.xsc.ptr, m)?; }
         for bi in 0..nb {
             let blk = &self.blocks[bi];
+            let early = self.overlap && self.overlap2 && m < TC_MIN && blk.moe.is_some() && matches!(blk.ffn, Ffn::Moe);
+            if early {
+                self.ev_fork.record(&self.s)?; self.ev_fork.wait_on(&self.s2)?;
+                self.side.set(true);
+                let r = self.routed(blk.moe.as_ref().unwrap(), m);
+                self.side.set(false);
+                r?;
+                self.ev_join.record(&self.s2)?;
+            }
             match blk.mix { Mix::Gdp(gi) => self.gdp_mix(gi, m, ng, snap)?, Mix::Att(ai) => self.att_mix(ai, m, any_sparse)? }
             let next = opening(bi + 1);
             match blk.ffn {
@@ -832,7 +845,10 @@ impl Nemo {
                 Ffn::Moe => {
                     let mo = blk.moe.as_ref().unwrap();
                     self.write_reads(&blk.att_port, b.mo.ptr, 0, m, &[(blk.ffn_port.read, blk.ffn_port.norm, b.xffn.ptr, q8)])?;
-                    if self.overlap && m < TC_MIN {
+                    if early {
+                        self.ffn(mo.sw1, mo.sw2, 4096, b.xffn.ptr, b.fo.ptr, m, q8)?;
+                        self.ev_join.wait_on(&self.s)?;
+                    } else if self.overlap && m < TC_MIN {
                         // shared expert on the side stream, routed experts on the main one; join before the write
                         self.ev_fork.record(&self.s)?; self.ev_fork.wait_on(&self.s2)?;
                         self.side.set(true);
@@ -1117,6 +1133,16 @@ pub fn cli_bench(dir: &str) -> R<()> {
         let tot: f64 = v.iter().map(|x| x.2).sum::<f64>() / it as f64;
         println!("--- kernel GPU time per {tag} pass: {tot:.2} ms in {} launches", v.iter().map(|x| x.1).sum::<usize>() / it);
         for (nm, c, t) in v.iter().take(40) { println!("  {:>7.3} ms {:5.1}%  x{:<4} {nm}", t / it as f64, 100.0 * t / it as f64 / tot, c / it); }
+    }
+    if n.kprof.is_some() && n.has_mtp() {
+        // one draft step (MTP block + draft head + pick), kernel by kernel
+        let _ = n.kprof_take()?;
+        let it = 10;
+        for _ in 0..it { let p = n.slots[0].len; n.mtp(&[Row { slot: 0, tok: 5000, pos: p - 1 }], false, &[0])?; n.draft_tokens(1)?; }
+        let v = n.kprof_take()?;
+        let tot: f64 = v.iter().map(|x| x.2).sum::<f64>() / it as f64;
+        println!("--- kernel GPU time per draft step: {tot:.2} ms in {} launches", v.iter().map(|x| x.1).sum::<usize>() / it);
+        for (nm, c, t) in v.iter().take(25) { println!("  {:>7.3} ms {:5.1}%  x{:<4} {nm}", t / it as f64, 100.0 * t / it as f64 / tot, c / it); }
     }
     time("verify 4 rows", &mut n, &mut |n, _| { let p = n.slots[0].len; let r: Vec<Row> = (0..4).map(|k| Row { slot: 0, tok: 5000 + k as u32, pos: p + k }).collect(); n.forward_spec(&r)?; n.commit(0, 4, 4)?; Ok(4) })?; show(&n, "4 rows");
     time("head argmax 1 row", &mut n, &mut |n, _| { n.argmax(0, 1)?; Ok(0) })?;
