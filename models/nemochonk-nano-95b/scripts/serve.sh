@@ -3,7 +3,7 @@
 # Takes the shared GPU lock (~/relay/gpu.lock): only one model server or benchmark holds the GPU at a time; the lock stays
 # with the server until it exits. Refuses to load when memory is short.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-WEIGHTS="${RELAY_WEIGHTS:-$HOME/relay/weights}/NemoChonk-Nano-95B-A7B-Preview"
+WEIGHTS="${NEMO_WEIGHTS:-${RELAY_WEIGHTS:-$HOME/relay/weights}/NemoChonk-Nano-95B-A7B-Preview}"
 exec 9>"${RELAY_LOCK:-$HOME/relay/gpu.lock}"
 flock -n 9 || { echo "GPU lock is held by another model server or benchmark; not starting" >&2; exit 1; }
 a=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)

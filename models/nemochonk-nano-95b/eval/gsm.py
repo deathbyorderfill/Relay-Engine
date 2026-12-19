@@ -1,6 +1,6 @@
 """GSM8K accuracy through the NemoChonk server. usage: gsm.py <n problems> <out json> [concurrency]"""
 import json, re, sys, time, threading, urllib.request, pandas as pd
-URL = "http://127.0.0.1:30001/v1/chat/completions"
+URL = "http://127.0.0.1:30000/v1/chat/completions"
 n, out, conc = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 4
 # dataset: hf download openai/gsm8k --repo-type dataset --local-dir gsm8k   (kept out of git)
 df = pd.read_parquet("gsm8k/main/test-00000-of-00001.parquet").head(n)

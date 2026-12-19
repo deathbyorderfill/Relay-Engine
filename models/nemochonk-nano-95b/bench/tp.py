@@ -1,6 +1,7 @@
 """Throughput probe for the NemoChonk server: single stream per task, then N concurrent streams."""
 import json, sys, time, threading, urllib.request
-URL = "http://127.0.0.1:30001/v1/chat/completions"
+import os
+URL = "http://127.0.0.1:%s/v1/chat/completions" % os.environ.get("PORT", "30001")
 TASKS = {
  "prose": "Write a 300-word essay on why the Roman Empire fell.",
  "code":  "Write a Python class implementing an LRU cache with get and put in O(1), with type hints and a short usage example.",

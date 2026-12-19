@@ -1552,3 +1552,55 @@ extern "C" __global__ void __launch_bounds__(512) nm_group2(const int* __restric
         prs[off[x] + rank] = p;
     }
 }
+// NVFP4 -> bf16 in place (the 4-bit trunk's BF16 copy, for large passes): codes [rows][K/2] (low nibble first), E4M3 scales
+// [rows][K/16], power-of-two global g, so every value is exact in bf16 and equals what the FP4 GEMV computes. grid rows, block 256
+__device__ __forceinline__ float e4m3_to_f(uint32_t b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u;
+    const float v = e == 0 ? ldexpf((float)m, -9) : ldexpf((float)(8u + m), (int)e - 10);
+    return (b & 0x80u) ? -v : v;
+}
+extern "C" __global__ void nm_deq4(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, float g, bf16* __restrict__ W, int K) {
+    const float mags[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    const int r = blockIdx.x;
+    for (int grp = threadIdx.x; grp < K / 16; grp += blockDim.x) {
+        const uint2 c = reinterpret_cast<const uint2*>(codes + (size_t)r * (K / 2) + grp * 8)[0];
+        const float step = e4m3_to_f(scales[(size_t)r * (K / 16) + grp]) * g;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            const uint32_t nb = ((i < 8 ? c.x >> (4 * i) : c.y >> (4 * (i - 8)))) & 15u;
+            const float v = mags[nb & 7u] * step;
+            W[(size_t)r * K + grp * 16 + i] = F2B((nb & 8u) ? -v : v);
+        }
+    }
+}
+// GPTQ calibration: H[k][k] += X^T X over m rows of bf16 X (leading dim ldx); upper 64x64 tiles only. grid (k/64, k/64), block 256
+extern "C" __global__ void __launch_bounds__(256) nm_syrk(const bf16* __restrict__ X, int ldx, int k, int m, float* __restrict__ H) {
+    const int bi = blockIdx.y, bj = blockIdx.x;
+    if (bj < bi) return;
+    __shared__ float xa[16][64], xb[16][64];
+    const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+    float acc[4][4] = {};
+    for (int r0 = 0; r0 < m; r0 += 16) {
+        for (int idx = threadIdx.x; idx < 16 * 64; idx += 256) {
+            const int rr = idx >> 6, cc = idx & 63, r = r0 + rr;
+            xa[rr][cc] = r < m ? B2F(X[(size_t)r * ldx + bi * 64 + cc]) : 0.f;
+            xb[rr][cc] = r < m ? B2F(X[(size_t)r * ldx + bj * 64 + cc]) : 0.f;
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int rr = 0; rr < 16; rr++) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) { a[i] = xa[rr][ty * 4 + i]; b[i] = xb[rr][tx * 4 + i]; }
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) H[(size_t)(bi * 64 + ty * 4 + i) * k + bj * 64 + tx * 4 + j] += acc[i][j];
+}

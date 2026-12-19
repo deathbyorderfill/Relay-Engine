@@ -76,6 +76,13 @@ pub struct Nemo {
     head8: (u64, u64),
     /// NEMO_HEAD4: NVFP4 copy of the output head (codes, scales, global scale) for screening and drafting; slack in logits
     head4: Option<(DBuf, DBuf, f32)>, slack4: f32,
+    /// NEMO_TRUNK4: NVFP4 copies (codes, scales, power-of-two global scale) of the big trunk matrices, keyed by the bf16 weight
+    /// pointer; the bf16 weight itself holds the same values (dequantized in place) for large passes
+    fp4: HashMap<u64, (u64, u64, f32)>, _fp4_bufs: Vec<DBuf>,
+    /// NVFP4 candidates (bf16 pointer -> name, n, k), and the GPTQ capture (nemo-capture): key weight -> (H = X^T X, k, rows),
+    /// other weights fed the same input -> key
+    t4: HashMap<u64, (String, usize, usize)>, cap: std::cell::RefCell<Option<HashMap<u64, (DBuf, usize, u64)>>>,
+    cap_alias: std::cell::RefCell<HashMap<u64, u64>>, in_gemms: std::cell::Cell<bool>,
     _dev: Device, pub s: Stream, _m: Module, f: HashMap<&'static str, Func>, w: Weights,
     blocks: Vec<Block>, gdp: Vec<Gdp>, att: Vec<Att>, mtp: Option<MtpW>,
     emb: u64, out_w: u64, readout: Port, full: bool,
@@ -103,7 +110,7 @@ pub struct Nemo {
 }
 
 const KERNELS: &[&str] = &["nm_embed", "nm_norm", "nm_read", "nm_write", "nm_add", "nm_q8", "nm_q8w", "nm_gemm", "nm_act", "nm_route", "nm_exp1", "nm_exp2",
-    "nm_combine", "nm_gdp_conv", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_attn", "nm_idx_score", "nm_topk", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2", "nm_gdp_rec9"];
+    "nm_combine", "nm_gdp_conv", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_attn", "nm_idx_score", "nm_topk", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2", "nm_gdp_rec9", "nm_deq4", "nm_syrk"];
 
 fn env_att_dense() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| env_bool("NEMO_ATT_DENSE", true)) }
 fn mem_available_gib() -> f64 {
@@ -157,6 +164,48 @@ impl Nemo {
             let b = v.bytes(name).ok_or_else(|| format!("missing tensor {name}"))?;
             Ok(b.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect())
         };
+        // the big trunk matrices that NEMO_TRUNK4 stores in NVFP4 (and nemo-capture calibrates): name, bf16 pointer, n, k
+        let skip4 = std::env::var("NEMO_TRUNK4_SKIP").unwrap_or_default();
+        let t4list: Vec<(String, u64, usize, usize)> = {
+            let gdp = ["attention.wq.weight", "attention.wk.weight", "attention.wv.weight", "attention.wo.weight", "attention.wo_gate.weight"];
+            let cls = |n: &str| -> Option<&'static str> {
+                if n.ends_with("shared_experts.w1.weight") || n.ends_with("shared_experts.w2.weight") { Some("shared") }
+                else if n.ends_with("ffn.ffn.w1.weight") || n.ends_with("ffn.ffn.w2.weight") { Some("dense") }
+                else if gdp.iter().any(|x| n.ends_with(x)) { Some(if v.info(&format!("{}.qscale_weight", n.strip_suffix(".weight").unwrap())).is_some() { "att" } else { "gdp" }) }
+                else { None }
+            };
+            v.tensors.iter().filter(|t| t.name.starts_with("layers.") && want(&t.name) && t.shape.len() == 2 && t.shape[0] >= 384 && t.shape[1] % 512 == 0)
+                .filter_map(|t| cls(&t.name).filter(|c| !skip4.split(',').any(|x| x == *c)).map(|_| (t.name.clone(), w.ptr(&t.name), t.shape[0], t.shape[1]))).collect()
+        };
+        // NEMO_TRUNK4 (lossy, gated): those matrices in NVFP4. NEMO_TRUNK4_GPTQ=<dir>: GPTQ-calibrated codes from
+        // tools/gptq4.py (<name>.q4codes / .q4scales / .q4g); otherwise round-to-nearest from the original bf16 values
+        let (mut fp4, mut fp4_bufs) = (HashMap::new(), vec![]);
+        if env_bool("NEMO_TRUNK4", false) {
+            let gv = match std::env::var("NEMO_TRUNK4_GPTQ") { Ok(d) => Some(crate::safetensors::View::open(std::path::Path::new(&d))?), Err(_) => None };
+            let (mut nq, mut ng, mut bytes) = (0usize, 0usize, 0usize);
+            for (name, wp, n, k) in &t4list {
+                let (wp, n, k) = (*wp, *n, *k);
+                let pre = gv.as_ref().and_then(|g| Some((g.bytes(&format!("{name}.q4codes"))?, g.bytes(&format!("{name}.q4scales"))?, g.f32_scalar(&format!("{name}.q4g"))?)));
+                let (codes, scales, g) = match pre {
+                    Some((c, sc, g)) => {
+                        if c.len() != n * k / 2 || sc.len() != n * k / 16 { return Err(format!("{name}: GPTQ overlay has the wrong size").into()); }
+                        ng += 1; (DBuf::from_slice(c)?, DBuf::from_slice(sc)?, g)
+                    }
+                    None => {
+                        let am = crate::tc::amax4(wp, 0, n, k, 1, &s)?[0];
+                        let g = if am > 0.0 { 2f32.powi((am / (6.0 * 448.0)).log2().ceil() as i32) } else { 1.0 };
+                        let (c, sc, _) = crate::tc::requant4_g(wp, 0, n, k, 1, vec![g], &s)?;
+                        (c, sc, g)
+                    }
+                };
+                let (cp, sp, k_) = (codes.ptr, scales.ptr, k as i32);
+                unsafe { f["nm_deq4"].launch((n as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![cp, sp, g, wp, k_])?; }
+                fp4.insert(wp, (cp, sp, g)); bytes += codes.bytes + scales.bytes; fp4_bufs.push(codes); fp4_bufs.push(scales);
+                nq += 1;
+            }
+            s.sync()?;
+            eprintln!("nemo: NEMO_TRUNK4: {nq} trunk matrices in NVFP4 ({:.2} GB, {ng} GPTQ-calibrated){}", bytes as f64 / 1e9, if skip4.is_empty() { String::new() } else { format!(", skipping {skip4}") });
+        }
         let trunk_q8 = env_bool("NEMO_TRUNK_Q8", true);
         // snap the MXFP8 trunk weights onto the FP8 grid (stored values are unrounded)
         let (mut mx8, mut mx8_bufs) = (HashMap::new(), vec![]);
@@ -166,6 +215,7 @@ impl Nemo {
             for t in v.tensors.iter().filter(|t| t.name.ends_with(".qscale_weight") && want(&t.name)) {
                 let base = format!("{}.weight", t.name.strip_suffix(".qscale_weight").unwrap());
                 let wt = w.get(&base).ok_or_else(|| format!("{base} missing"))?;
+                if fp4.contains_key(&wt.ptr) { continue; }
                 let (n, k) = (wt.info.shape[0], wt.info.shape[1]);
                 let (wp, qp, k_) = (wt.ptr, w.ptr(&t.name), k as i32);
                 unsafe { f["nm_q8w"].launch((n as u32, 1, 1), (256, 1, 1), 0, s.s, &mut args![wp, qp, k_])?; }
@@ -202,6 +252,7 @@ impl Nemo {
             for t in v.tensors.iter().filter(|t| want(&t.name) && t.name.starts_with("layers.")
                 && ["attention.wq.weight", "attention.wk.weight", "attention.wv.weight", "attention.wo_gate.weight", "attention.wo.weight"].iter().any(|x| t.name.ends_with(x))
                 && v.info(&format!("{}.qscale_weight", t.name.strip_suffix(".weight").unwrap())).is_none()) {
+                if fp4.contains_key(&w.ptr(&t.name)) { continue; }
                 fp8_copy(w.ptr(&t.name), t.shape[0], t.shape[1], true, &mut mx8, &mut mx8_bufs)?;
                 ng += 1;
             }
@@ -325,7 +376,8 @@ impl Nemo {
             eprintln!("nemo: NVFP4 head copy for screening and drafting ({:.0} MB)", (c.bytes + sc.bytes) as f64 / 1e6);
             Some((c, sc, g[0]))
         } else { None };
-        Ok(Nemo { s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
+        Ok(Nemo { t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
+            cap_alias: std::cell::RefCell::new(HashMap::new()), in_gemms: std::cell::Cell::new(false), fp4, _fp4_bufs: fp4_bufs, s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
             head4, slack4: std::env::var("NEMO_SLACK4").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0), head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), pass: std::cell::Cell::new(None), dense_ctx,
             draft_vocab: env_usize("NEMO_DRAFT_VOCAB", 65536).clamp(1024, VOCAB),
             fuse: env_bool("NEMO_FUSE", true),
@@ -393,12 +445,30 @@ impl Nemo {
     }
     /// Y[m][n] = X[m][k] . W^T ; bf16 output with leading dim ldy when `bf`, else fp32.
     fn gemm(&self, w: u64, x: u64, ldx: usize, y: u64, ldy: usize, bf: bool, n: usize, k: usize, m: usize) -> R<()> {
-        if self.kprof.is_some() { let nm = format!("gemm {n}x{k}{}", if self.mx8.contains_key(&w) { " fp8" } else { "" }); return self.kp(&nm, || self.gemm_(w, x, ldx, y, ldy, bf, n, k, m)); }
+        if self.kprof.is_some() { let nm = format!("gemm {n}x{k}{}", if self.fp4.contains_key(&w) { " fp4" } else if self.mx8.contains_key(&w) { " fp8" } else { "" }); return self.kp(&nm, || self.gemm_(w, x, ldx, y, ldy, bf, n, k, m)); }
         self.gemm_(w, x, ldx, y, ldy, bf, n, k, m)
     }
+    /// GPTQ capture: H += X^T X for the input of the NVFP4 candidates among `ws` (one H per distinct input)
+    fn cap_acc(&self, ws: &[u64], x: u64, ldx: usize, k: usize, m: usize) -> R<()> {
+        let mut cap = self.cap.borrow_mut();
+        let Some(c) = cap.as_mut() else { return Ok(()) };
+        let t: Vec<u64> = ws.iter().copied().filter(|w| self.t4.contains_key(w)).collect();
+        let Some(&key) = t.first() else { return Ok(()) };
+        for &o in &t[1..] { self.cap_alias.borrow_mut().insert(o, key); }
+        if !c.contains_key(&key) { let b = DBuf::new(k * k * 4)?; b.zero()?; c.insert(key, (b, k, 0)); }
+        let e = c.get_mut(&key).unwrap();
+        e.2 += m as u64;
+        let (hp, ld, k_, m_) = (e.0.ptr, ldx as i32, k as i32, m as i32);
+        unsafe { self.f["nm_syrk"].launch(((k / 64) as u32, (k / 64) as u32, 1), (256, 1, 1), 0, self.cs().s, &mut args![x, ld, k_, m_, hp])?; }
+        Ok(())
+    }
     fn gemm_(&self, w: u64, x: u64, ldx: usize, y: u64, ldy: usize, bf: bool, n: usize, k: usize, m: usize) -> R<()> {
+        if !self.in_gemms.get() { self.cap_acc(&[w], x, ldx, k, m)?; }
         if let Some(tc) = &self.tc {
             if m < TC_MIN && self.tc_small && n >= 384 && k % 512 == 0 {
+                if let Some(&(c, sc, g)) = self.fp4.get(&w) {
+                    return tc.dense(crate::tc::FP4, c, sc, g, x, ldx, y, if bf { ldy | crate::tc::BF16_OUT } else { ldy }, n, k, m, 4 * self.mmax, self.cskp(), self.cs());
+                }
                 if let Some(&(c, sc)) = self.mx8.get(&w) {
                     return tc.dense(crate::tc::MX8, c, sc, 1.0, x, ldx, y, if bf { ldy | crate::tc::BF16_OUT } else { ldy }, n, k, m, 4 * self.mmax, self.cskp(), self.cs());
                 }
@@ -418,17 +488,21 @@ impl Nemo {
         self.gemms_(x, ldx, k, m, mats)
     }
     fn gemms_(&self, x: u64, ldx: usize, k: usize, m: usize, mats: &[(u64, usize, u64, usize, bool)]) -> R<()> {
+        self.cap_acc(&mats.iter().map(|m| m.0).collect::<Vec<_>>(), x, ldx, k, m)?;
         if let Some(tc) = &self.tc {
             if m < TC_MIN && self.tc_small && k % 512 == 0 && mats.len() <= 6 && env_bool("NEMO_MULTI", true) {
                 let mm: Vec<(usize, u64, u64, f32, usize, u64, usize)> = mats.iter().map(|&(w, n, y, ldy, bf)| {
                     let ld = if bf { ldy | crate::tc::BF16_OUT } else { ldy };
+                    if let Some(&(c, sc, g)) = self.fp4.get(&w) { return (crate::tc::FP4, c, sc, g, n, y, ld); }
                     match self.mx8.get(&w) { Some(&(c, sc)) => (crate::tc::MX8, c, sc, 1.0, n, y, ld), None => (crate::tc::BF16, w, 0, 1.0, n, y, ld) }
                 }).collect();
                 return tc.multi_mix(&mm, x, ldx, k, m, 4 * self.mmax, self.cskp(), self.cs());
             }
         }
-        for &(w, n, y, ldy, bf) in mats { self.gemm(w, x, ldx, y, ldy, bf, n, k, m)?; }
-        Ok(())
+        self.in_gemms.set(true);
+        let r = mats.iter().try_for_each(|&(w, n, y, ldy, bf)| self.gemm(w, x, ldx, y, ldy, bf, n, k, m));
+        self.in_gemms.set(false);
+        r
     }
     fn q8(&self, x: u64, ldx: usize, k: usize, grp: usize, rule: i32, m: usize) -> R<()> {
         let (ldx_, k_, g_) = (ldx as i32, k as i32, grp as i32);
@@ -1285,5 +1359,45 @@ pub fn cli_head_err(dir: &str, ids_path: &str) -> R<()> {
     }
     println!("rows {rows}: max |FP8 - exact| {e8:.3}, max |NVFP4 - exact| {e4:.3} (tokens within 15 of the top)");
     println!("NVFP4 error histogram (0.5-logit bins): {:?}", hist4);
+    Ok(())
+}
+
+/// nemo-capture <model dir> <sequences file: one sequence of token ids per line, each a multiple of 256 long> <out dir>:
+/// GPTQ calibration statistics H = X^T X of the input of every NVFP4 candidate (tools/gptq4.py reads them).
+pub fn cli_capture(dir: &str, seqs: &str, out: &str) -> R<()> {
+    std::env::remove_var("NEMO_TRUNK4");
+    let lines: Vec<Vec<u32>> = std::fs::read_to_string(seqs)?.lines().filter(|l| !l.trim().is_empty()).map(parse_ids).collect();
+    let maxlen = lines.iter().map(|l| l.len()).max().unwrap_or(256);
+    let mut n = Nemo::load(dir, 1, maxlen.max(4096), 256)?;
+    *n.cap.borrow_mut() = Some(HashMap::new());
+    let t0 = Instant::now();
+    let mut tot = 0usize;
+    for (i, ids) in lines.iter().enumerate() {
+        if ids.len() % 256 != 0 { return Err(format!("sequence {i}: {} tokens, not a multiple of 256", ids.len()).into()); }
+        n.reset_slot(0)?;
+        for c0 in (0..ids.len()).step_by(256) {
+            let rows: Vec<Row> = (c0..c0 + 256).map(|p| Row { slot: 0, tok: ids[p], pos: p }).collect();
+            n.forward(&rows)?;
+        }
+        tot += ids.len();
+        if i % 20 == 0 { eprintln!("capture: {} sequences, {tot} tokens, {:.0} s", i + 1, t0.elapsed().as_secs_f64()); }
+    }
+    n.s.sync()?;
+    std::fs::create_dir_all(out)?;
+    let cap = n.cap.borrow_mut().take().unwrap();
+    let mut meta = String::new();
+    for (key, (h, k, rows)) in &cap {
+        let name = &n.t4[key].0;
+        let v: Vec<f32> = h.download(k * k)?;
+        std::fs::write(format!("{out}/{name}.H"), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+        meta.push_str(&format!("{name} {name} {k} {rows}\n"));
+    }
+    for (w, key) in n.cap_alias.borrow().iter() {
+        let (kn, k, rows) = (&n.t4[key].0, cap[key].1, cap[key].2);
+        meta.push_str(&format!("{} {kn} {k} {rows}\n", n.t4[w].0));
+    }
+    let missing: Vec<&String> = n.t4.iter().filter(|(w, _)| !cap.contains_key(w) && !n.cap_alias.borrow().contains_key(w)).map(|(_, v)| &v.0).collect();
+    std::fs::write(format!("{out}/meta.txt"), meta)?;
+    eprintln!("capture: {tot} tokens, {} input statistics for {} matrices, {} not seen {:?}", cap.len(), n.t4.len(), missing.len(), &missing[..missing.len().min(4)]);
     Ok(())
 }
