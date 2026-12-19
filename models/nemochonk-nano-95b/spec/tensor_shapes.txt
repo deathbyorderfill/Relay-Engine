@@ -1,0 +1,111 @@
+    32 BF16  [24] layers.N.attention.decay.A_log
+    32 BF16  [24] layers.N.attention.decay.dt_bias
+    32 BF16  [9216, 4] layers.N.attention.k_convNd.weight
+    32 BF16  [1536] layers.N.attention.o_norm.weight
+    32 BF16  [3072, 4] layers.N.attention.q_convNd.weight
+    32 BF16  [4608, 4] layers.N.attention.v_convNd.weight
+    32 BF16  [72, 3072] layers.N.attention.w_beta.weight
+    32 BF16  [24, 3072] layers.N.attention.w_decay.weight
+    32 BF16  [9216, 3072] layers.N.attention.wk.weight
+    32 BF16  [3072, 1536] layers.N.attention.wo.weight
+    32 BF16  [1536, 3072] layers.N.attention.wo_gate.weight
+    32 BF16  [3072, 3072] layers.N.attention.wq.weight
+    32 BF16  [4608, 3072] layers.N.attention.wv.weight
+    40 BF16  [3] layers.N.attention_connection.reader.read_logit
+    40 BF16  [3] layers.N.attention_connection.writer.discount.retention_logit
+    40 BF16  [3] layers.N.attention_connection.writer.write_logit
+    40 BF16  [3072] layers.N.attention_norm.weight
+     4 F32   [12288, 96] layers.N.ffn.ffn.wN.qscale_weight
+     4 BF16  [12288, 3072] layers.N.ffn.ffn.wN.weight
+     4 F32   [3072, 384] layers.N.ffn.ffn.wN.qscale_weight
+     4 BF16  [3072, 12288] layers.N.ffn.ffn.wN.weight
+    32 BF16  [3] layers.N.ffn_connection.reader.read_logit
+    32 BF16  [3] layers.N.ffn_connection.writer.discount.retention_logit
+    32 BF16  [3] layers.N.ffn_connection.writer.write_logit
+    32 BF16  [3072] layers.N.ffn_norm.weight
+     8 BF16  [128] layers.N.attention.indexer.k_norm.bias
+     8 BF16  [128] layers.N.attention.indexer.k_norm.weight
+     8 BF16  [3072] layers.N.attention.indexer.q_input_norm.bias
+     8 BF16  [3072] layers.N.attention.indexer.q_input_norm.weight
+     8 BF16  [4, 3072] layers.N.attention.indexer.weights_proj.weight
+     8 BF16  [128, 3072] layers.N.attention.indexer.wk.weight
+     8 F32   [512, 96] layers.N.attention.indexer.wq_b.qscale_weight
+     8 BF16  [512, 3072] layers.N.attention.indexer.wq_b.weight
+     8 F32   [256, 96] layers.N.attention.wk.qscale_weight
+     8 BF16  [256, 3072] layers.N.attention.wk.weight
+     8 F32   [3072, 128] layers.N.attention.wo.qscale_weight
+     8 BF16  [3072, 4096] layers.N.attention.wo.weight
+     8 F32   [4096, 96] layers.N.attention.wq.qscale_weight
+     8 BF16  [4096, 3072] layers.N.attention.wq.weight
+     8 F32   [256, 96] layers.N.attention.wv.qscale_weight
+     8 BF16  [256, 3072] layers.N.attention.wv.weight
+ 14336 U8    [4096, 384] layers.N.experts.N.wN.weight
+ 14336 U8    [4096, 24] layers.N.experts.N.wN.weight_scale
+ 14336 U8    [768, 2048] layers.N.experts.N.wN.weight
+ 14336 U8    [768, 128] layers.N.experts.N.wN.weight_scale
+    28 BF16  [512, 3072] layers.N.gate.weight
+    28 BF16  [768, 3072] layers.N.routed_expert_down_proj.weight
+    28 BF16  [768] layers.N.routed_expert_norm.weight
+    28 BF16  [3072, 768] layers.N.routed_expert_up_proj.weight
+    28 F32   [512] layers.N.router_biases
+    28 F32   [4096, 96] layers.N.shared_experts.wN.qscale_weight
+    28 BF16  [4096, 3072] layers.N.shared_experts.wN.weight
+    28 F32   [3072, 128] layers.N.shared_experts.wN.qscale_weight
+    28 BF16  [3072, 4096] layers.N.shared_experts.wN.weight
+    28 BF16  [3072] layers.N.shortcut_moe_pre_norm.weight
+    28 BF16  [3] layers.N.shortcut_moe_reader.read_logit
+     1 BF16  [128] mtp_layers.N.attention.indexer.k_norm.bias
+     1 BF16  [128] mtp_layers.N.attention.indexer.k_norm.weight
+     1 BF16  [3072] mtp_layers.N.attention.indexer.q_input_norm.bias
+     1 BF16  [3072] mtp_layers.N.attention.indexer.q_input_norm.weight
+     1 BF16  [4, 3072] mtp_layers.N.attention.indexer.weights_proj.weight
+     1 BF16  [128, 3072] mtp_layers.N.attention.indexer.wk.weight
+     1 F32   [512, 96] mtp_layers.N.attention.indexer.wq_b.qscale_weight
+     1 BF16  [512, 3072] mtp_layers.N.attention.indexer.wq_b.weight
+     1 F32   [256, 96] mtp_layers.N.attention.wk.qscale_weight
+     1 BF16  [256, 3072] mtp_layers.N.attention.wk.weight
+     1 F32   [3072, 128] mtp_layers.N.attention.wo.qscale_weight
+     1 BF16  [3072, 4096] mtp_layers.N.attention.wo.weight
+     1 F32   [4096, 96] mtp_layers.N.attention.wq.qscale_weight
+     1 BF16  [4096, 3072] mtp_layers.N.attention.wq.weight
+     1 F32   [256, 96] mtp_layers.N.attention.wv.qscale_weight
+     1 BF16  [256, 3072] mtp_layers.N.attention.wv.weight
+     1 BF16  [3072] mtp_layers.N.attention_norm.weight
+   512 U8    [4096, 384] mtp_layers.N.experts.N.wN.weight
+   512 U8    [4096, 24] mtp_layers.N.experts.N.wN.weight_scale
+   512 U8    [768, 2048] mtp_layers.N.experts.N.wN.weight
+   512 U8    [768, 128] mtp_layers.N.experts.N.wN.weight_scale
+     1 BF16  [3072] mtp_layers.N.ffn_norm.weight
+     1 BF16  [512, 3072] mtp_layers.N.gate.weight
+     1 BF16  [768, 3072] mtp_layers.N.routed_expert_down_proj.weight
+     1 BF16  [768] mtp_layers.N.routed_expert_norm.weight
+     1 BF16  [3072, 768] mtp_layers.N.routed_expert_up_proj.weight
+     1 F32   [512] mtp_layers.N.router_biases
+     1 F32   [4096, 96] mtp_layers.N.shared_experts.wN.qscale_weight
+     1 BF16  [4096, 3072] mtp_layers.N.shared_experts.wN.weight
+     1 F32   [3072, 128] mtp_layers.N.shared_experts.wN.qscale_weight
+     1 BF16  [3072, 4096] mtp_layers.N.shared_experts.wN.weight
+     1 BF16  [3072] mtp_layers.N.shortcut_moe_pre_norm.weight
+     1 F32   [3072, 192] mtp_linear.qscale_weight
+     1 BF16  [3072, 6144] mtp_linear.weight
+     1 BF16  [3072] mtp_norm.weight
+     1 BF16  [3072] mtp_norm_e.weight
+     1 BF16  [3072] mtp_norm_h.weight
+     1 BF16  [3072] norm.weight
+     1 BF16  [262144, 3072] output.weight
+     1 BF16  [2048, 8192] patch_merger.merging_layer.weight
+     1 BF16  [2048] pre_mm_projector_norm.weight
+     1 BF16  [262144, 3072] tok_embeddings.weight
+     1 BF16  [2048] vision_encoder.ln_pre.weight
+     1 BF16  [2048, 3, 14, 14] vision_encoder.patch_conv.weight
+    30 BF16  [2048, 2048] vision_encoder.transformer.layers.N.attention.wk.weight
+    30 BF16  [2048, 2048] vision_encoder.transformer.layers.N.attention.wo.weight
+    30 BF16  [2048, 2048] vision_encoder.transformer.layers.N.attention.wq.weight
+    30 BF16  [2048, 2048] vision_encoder.transformer.layers.N.attention.wv.weight
+    30 BF16  [2048] vision_encoder.transformer.layers.N.attention_norm.weight
+    60 BF16  [6144, 2048] vision_encoder.transformer.layers.N.feed_forward.wN.weight
+    30 BF16  [2048, 6144] vision_encoder.transformer.layers.N.feed_forward.wN.weight
+    30 BF16  [2048] vision_encoder.transformer.layers.N.ffn_norm.weight
+     1 BF16  [3072, 2048] vision_language_adapter.w_in.weight
+     1 BF16  [3072, 3072] vision_language_adapter.w_out.weight
+     1 BF16  [3] wide_residual_readout.read_logit

@@ -1,6 +1,10 @@
 #![allow(dead_code)]   // engine core is a library for the model folders; not every piece is used by every build
 //! Relay engine: Rust-native CUDA inference engine for DGX Spark (GB10); one binary, one folder per model under models/. std only.
 mod cuda;
+// NemoChonk Nano 95B-A7B Preview (models/nemochonk-nano-95b)
+#[path = "../../models/nemochonk-nano-95b/src/mistral/mod.rs"] mod mistral;
+#[path = "../../models/nemochonk-nano-95b/src/nemo.rs"] mod nemo;
+#[path = "../../models/nemochonk-nano-95b/src/nemo_engine.rs"] mod nemo_engine;
 mod fp;
 mod json;
 mod safetensors;
@@ -17,6 +21,8 @@ fn usage() -> ! {
     eprintln!("usage: relay <command> ...
   engine probes:  info | bw | mma-peak | launch-lat | gemm-roof | gemm-bench
   weights:        list <weights dir> [--all] | load-test <weights dir> [prefix] [--drop-cache]
+  NemoChonk:      nemo-serve | nemo-selftest | nemo-score | nemo-bench | nemo-gemm-bench | nemo-taps | nemo-gen
+                  mistral-test | mistral-tokenize | mistral-chat-render | mistral-serve-echo
   models add their own commands (see models/<model>/README.md on their branch)");
     std::process::exit(2)
 }
@@ -164,6 +170,15 @@ fn mma_peak() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 
+/// nemo-serve <model dir> [addr]: OpenAI-compatible API for NemoChonk Nano (binds 127.0.0.1 unless told otherwise).
+fn nemo_serve(dir: &str, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // fail before loading 56 GiB of weights if another server already holds the port
+    drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another nemo-serve running?"))?);
+    let engine = nemo_engine::NemoEngine::start(dir)?;
+    eprintln!("nemo: serving on http://{addr}");
+    mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano")
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 { usage(); }
@@ -179,6 +194,19 @@ fn main() {
         "gemm-roof" => tc::gemm_roof(),
         "gemm-bench" => tc::gemm_bench(),
         "load-test" => load_test(&arg_view, a.get(3).map(|s| s.as_str()).unwrap_or("model.language_model.layers.0."), flag("--drop-cache")),
+        "nemo-serve" => nemo_serve(&a[2], a.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:30001")),
+        "nemo-taps" => nemo::cli_taps(&a[2], &a[3], &a[4]),
+        "nemo-score" => nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
+        "nemo-gemm-bench" => nemo::cli_gemm_bench(&a[2]),
+        "nemo-bench" => nemo::cli_bench(&a[2]),
+        "nemo-head-err" => nemo::cli_head_err(&a[2], &a[3]),
+        "nemo-capture" => nemo::cli_capture(&a[2], &a[3], &a[4]),
+        "nemo-selftest" => nemo::cli_selftest(&a[2], &a[3]),
+        "nemo-gen" => nemo::cli_gen(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16), flag("--step")),
+        "mistral-tokenize" => mistral::cli_tokenize(&a[2..]),
+        "mistral-chat-render" => mistral::cli_chat_render(&a[2..]),
+        "mistral-test" => mistral::cli_test(&a[2..]),
+        "mistral-serve-echo" => mistral::cli_serve_echo(&a[2..]),
         _ => usage(),
     };
     if let Err(e) = r { eprintln!("error: {e}"); std::process::exit(1); }
