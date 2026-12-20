@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/DGX%20Spark-GB10%20240%20GB%2Fs-22D3EE?style=flat&colorA=222222" alt="DGX Spark GB10">
   <img src="https://img.shields.io/badge/deps-zero-34D399?style=flat&colorA=222222" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20tok%2Fs%20prose-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
+  <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
 </p>
 
 ```
@@ -42,6 +43,20 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 | **Prefill (256 rows)** | — | 741 tok/s | **1,350 tok/s** |
 | **GSM8K-200** | 194/200 | 195/200 | **195/200 (97.5%)** |
 | **Decode-path loss (`mix1500`)** | 2.01527 | 2.02386 | **2.02229** |
+
+### Qwen4-35B-A3B + DFlash2 ([`models/qwen4-35b-a3b/`](models/qwen4-35b-a3b/README.md))
+
+2.625-bpw **H32-SF4D64** (default) and **NVFP4** checkpoints with row-shape-invariant greedy decode (`FERRITE_ROWINV=1`), lossless 0-TV sampled speculative decoding (DDTree + TreeWY), 128B-coalesced BF16-MMA kernels, and 8 concurrent 264k-context slots (~13–15 s cold boot) on a single NVIDIA DGX Spark GB10:
+
+| Metric (SparkModelBench, Single DGX Spark GB10) | **Relay / Ferrite (H32-SF4D64)** |
+|---|---:|
+| **SparkModelBench Total** | **83.6** *(quality 20.0, fidelity 19.5)* |
+| **Code (5/5 checks)** | **256 tok/s** |
+| **Prose** | **137 tok/s** |
+| **Structured** | **367 tok/s** |
+| **1-Stream / 4-Stream / 8-Stream** | **200 / 376 / 492 tok/s** |
+| **Prefill (8K / 128K / 256K)** | **8,128 / 7,411 / 7,115 tok/s** |
+| **Determinism & Oracle** | `test-rowseq` PASS (0 flips), `test-prefilldet` PASS, `q4-oracle` 618/708 |
 
 ## On the Spark
 
