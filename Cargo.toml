@@ -3,6 +3,8 @@ name = "relay-engine"
 version = "0.1.0"
 edition = "2021"
 build = "build.rs"
+license-file = "LICENSE"
+publish = false
 
 # std only: no dependencies (no third-party code)
 [dependencies]

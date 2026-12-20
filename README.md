@@ -70,3 +70,9 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 `main` holds the engine and every promoted model; it builds one binary, `target/release/relay`. A model in progress lives
 on its own branch, `demo/<model>`, checked out at `~/relay/demobuilds/<model>`, where it is built, served and optimised until it
 passes `docs/PROMOTE.md` and is merged.
+
+## License
+
+Proprietary, all rights reserved. This repository is public to be read, not to be reused: using, cloning, copying,
+modifying or redistributing any part of it needs written consent from the owner first. See [LICENSE](LICENSE); to ask,
+open an issue.
