@@ -9,6 +9,7 @@ mod json;
 #[path = "../../models/nemochonk-nano-95b/src/mistral/mod.rs"] mod mistral;
 #[path = "../../models/qwen4-35b-a3b/src/model.rs"] mod model;
 #[path = "../../models/nemochonk-nano-95b/src/nemo.rs"] mod nemo;
+#[path = "../../models/nemochonk-nano-95b/src/nemo_vision.rs"] mod nemo_vision;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_engine.rs"] mod nemo_engine;
 mod safetensors;
 mod server;
@@ -29,7 +30,7 @@ fn usage() -> ! {
   weights:        list [view] [--all] | load-test <weights dir> [prefix] [--drop-cache]
   Qwen4-35B-A3B:  serve [addr] [model] [view] | q4-oracle | q4-chat-check | test-rowseq | test-prefilldet
                   test-dflash | test-tree | test-tools | bench-pass | head-err | tokenize | chat-render | serve-echo
-  NemoChonk-95B:  nemo-serve | nemo-selftest | nemo-score | nemo-bench | nemo-head-err | nemo-capture
+  NemoChonk-95B:  nemo-serve <dir> [addr] [--no-vision] | nemo-selftest | nemo-score | nemo-bench | nemo-head-err | nemo-capture
                   nemo-gemm-bench | nemo-taps | nemo-gen | mistral-test | mistral-tokenize | mistral-chat-render | mistral-serve-echo");
     std::process::exit(2)
 }
@@ -235,8 +236,19 @@ fn mma_peak() -> Result<(), Box<dyn std::error::Error>> {
     d.sync()?; Ok(())
 }
 
-/// nemo-serve <model dir> [addr]: OpenAI-compatible API for NemoChonk Nano (binds 127.0.0.1 unless told otherwise).
-fn nemo_serve(dir: &str, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// nemo-serve <model dir> [addr] [--no-vision]: OpenAI-compatible API for NemoChonk Nano (vision on by default).
+fn nemo_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut pos: Vec<&str> = vec![];
+    for x in args {
+        match x.as_str() {
+            "--no-vision" => std::env::set_var("NEMO_VISION", "0"),
+            "--vision" => std::env::set_var("NEMO_VISION", "1"),
+            s if s.starts_with("--") => return Err(format!("nemo-serve: unknown flag `{s}` (expected --no-vision or --vision)").into()),
+            s => pos.push(s),
+        }
+    }
+    let dir = *pos.first().ok_or("nemo-serve: missing <model dir>")?;
+    let addr = pos.get(1).copied().unwrap_or("127.0.0.1:30001");
     // fail before loading 56 GiB of weights if another server already holds the port
     drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another nemo-serve running?"))?);
     let engine = nemo_engine::NemoEngine::start(dir)?;
@@ -278,7 +290,7 @@ fn main() {
         "prefill-hash" => model::prefill_hash(&view),
         "dump-moe-cal" => model::dump_moe_cal(&view, a.get(2).map(|s| s.as_str()).unwrap_or(""), a.get(3).map(|s| s.as_str()).unwrap_or("")),
         "nemo-taps" => nemo::cli_taps(&a[2], &a[3], &a[4]),
-        "nemo-serve" => nemo_serve(&a[2], a.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:30001")),
+        "nemo-serve" => nemo_serve(&a[2..]),
         "nemo-score" => nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
         "nemo-gemm-bench" => nemo::cli_gemm_bench(&a[2]),
         "nemo-bench" => nemo::cli_bench(&a[2]),

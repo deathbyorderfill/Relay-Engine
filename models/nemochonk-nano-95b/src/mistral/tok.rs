@@ -83,6 +83,7 @@ pub struct Ctl {
     pub bos: u32, pub eos: u32, pub inst: u32, pub inst_end: u32, pub tools: u32, pub tools_end: u32,
     pub results: u32, pub results_end: u32, pub tool_calls: u32, pub sys: u32, pub sys_end: u32, pub args: u32,
     pub think: u32, pub think_end: u32, pub settings: u32, pub settings_end: u32,
+    pub img: u32, pub img_break: u32, pub img_end: u32,
 }
 
 /// Pieces up to this many bytes are cached once merged (longer ones are rare and would bloat the cache).
@@ -127,6 +128,7 @@ impl Tekken {
             results: id("[TOOL_RESULTS]")?, results_end: id("[/TOOL_RESULTS]")?, tool_calls: id("[TOOL_CALLS]")?,
             sys: id("[SYSTEM_PROMPT]")?, sys_end: id("[/SYSTEM_PROMPT]")?, args: id("[ARGS]")?,
             think: id("[THINK]")?, think_end: id("[/THINK]")?, settings: id("[MODEL_SETTINGS]")?, settings_end: id("[/MODEL_SETTINGS]")?,
+            img: id("[IMG]").unwrap_or(10), img_break: id("[IMG_BREAK]").unwrap_or(12), img_end: id("[IMG_END]").unwrap_or(13),
         };
         let mut literal: Vec<(String, u32)> = specials.iter().enumerate().filter(|(i, x)| **x != format!("<SPECIAL_{i}>")).map(|(i, x)| (x.clone(), i as u32)).collect();
         literal.sort_by(|a, b| b.0.len().cmp(&a.0.len()));

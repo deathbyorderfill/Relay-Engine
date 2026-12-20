@@ -3,11 +3,12 @@
 Weights: `~/relay/weights/NemoChonk-Nano-95B-A7B-Preview` (`hf download mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63 GB:
 MXFP4 routed experts + BF16 trunk whose MXFP8 layers are FP8-rounded at load). Loads in ~20 s, ~56 GiB resident.
 
-Serve: `scripts/serve.sh [addr]` (OpenAI-compatible; default 127.0.0.1:30001; takes the GPU lock).
+Serve: `scripts/serve.sh [addr] [--no-vision]` (OpenAI-compatible; default `127.0.0.1:30001`; takes the GPU lock). Native Pixtral/Mistral-5 vision (`image_url` data URIs, 30-layer ViT + 2×2 patch merger, ~3.1 GiB BF16, 0% text-only overhead) is **enabled by default** — pass `--no-vision` (or `NEMO_VISION=0`) to disable it.
 
 | Path | What |
 |---|---|
 | `src/nemo.rs`, `kernels/nemo.cu` | forward pass: 40 blocks (32 GDP, 8 sparse attention), 3 wide residual streams, shortcut MoE, MTP head |
+| `src/nemo_vision.rs`, `kernels/nemo_vision.cu` | Pixtral 30-layer ViT encoder (axial 2D RoPE, O(1)-memory bidirectional FlashAttention, 2×2 patch merger, GELU-tanh adapter) |
 | `src/nemo_engine.rs` | serving: slots, prefix reuse, MTP speculative decoding with exact verification, sampling with min_p |
 | `src/mistral/` | Tekken tokenizer, chat renderer, output parser (reasoning / tool calls), HTTP endpoints |
 | `spec/` | the model's maths, written from Mistral's reference implementation |

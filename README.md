@@ -27,7 +27,7 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 
 ### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
 
-240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² activation-sparse column-major routed expert W2 (`531 GB/s` effective) + fused MTP speculative decoding with exact verification on a single NVIDIA DGX Spark GB10 (240 GB/s):
+240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² activation-sparse column-major routed expert W2 (`531 GB/s` effective) + fused MTP speculative decoding with exact verification + built-in **Pixtral/Mistral-5 Vision** (on by default; pass `--no-vision` or `NEMO_VISION=0` to disable) on a single NVIDIA DGX Spark GB10 (240 GB/s):
 
 <p align="center">
   <img src="docs/assets/nemochonk-benchmark.png" alt="NemoChonk Nano 95B-A7B DGX Spark Benchmarks" width="900" />

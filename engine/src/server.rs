@@ -11,6 +11,14 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
+pub struct ImageInput {
+    pub hash: u64,
+    pub hp: usize,
+    pub wp: usize,
+    pub rgb_f32: Vec<f32>,
+}
+
+#[derive(Clone)]
 pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub temperature: f32, pub stop_ids: Vec<u32>, pub top_p: f32, pub top_k: usize, pub seed: Option<u64>,
                        /// Drop tokens less likely than `min_p` times the most likely one (after temperature); 0 = off.
                        pub min_p: f32,
@@ -18,7 +26,9 @@ pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub tempera
                        pub think_end: Option<u32>,
                        /// Prefix-cache namespace (hash of the request's `cache_salt`, 0 = none): requests only share cached
                        /// prefixes with requests of the same salt.
-                       pub salt: u64 }
+                       pub salt: u64,
+                       /// Optional preprocessed images matching `[IMG]` spans in `prompt`.
+                       pub images: Vec<ImageInput> }
 /// Exact scoring result of a prompt: per prompt position i >= 1, log P(prompt[i] | prompt[..i]) with the argmax token and
 /// its log-probability at that position; then the generated tokens with the same three values.
 #[derive(Default, Clone)]
@@ -180,7 +190,7 @@ impl Server {
                              top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(0.95) as f32,
                              top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(20),
                              seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64), min_p: 0.0,
-                             think_end: if eff != "off" { self.think_end } else { None }, salt: salt_of(&body) };
+                             think_end: if eff != "off" { self.think_end } else { None }, salt: salt_of(&body), images: vec![] };
         let thinking = eff != "off";
         let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
         let tools = body.get("tools").and_then(|x| x.as_arr()).unwrap_or(&[]);
@@ -411,7 +421,7 @@ impl Server {
             top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
             top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(0),
             seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64),
-            min_p: 0.0, think_end: None, salt: salt_of(&body),
+            min_p: 0.0, think_end: None, salt: salt_of(&body), images: vec![],
         };
         let req_num = REQ_ID.fetch_add(1, Ordering::Relaxed);
         let id = format!("cmpl-ferrite{:016x}", req_num);

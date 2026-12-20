@@ -1,6 +1,7 @@
 //! Serving engine for NemoChonk on `nemo::Nemo`: request queue, sequence slots with prompt-prefix reuse, batched decode
 //! with the model's own 3-token MTP drafts (speculative decoding with exact verification), sampling.
 //! Scheduling: per pass either one prefill chunk of one sequence, or one verify step for every decoding sequence.
+use crate::cuda::DBuf;
 use crate::nemo::{Nemo, Row, SNAP, VOCAB};
 use crate::server::{Engine, GenRequest, GenStats};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,8 @@ struct Seq {
     next: Option<u32>, drafts: Vec<u32>,
     /// resumed exactly at the slot's checkpoint: its last hidden state is row 0 of the backbone output until sampled
     at_ck: bool, rounds: u64, drafted: u64, accepted: u64,
+    /// optional encoded image embeddings `[N_img_tokens, 3072]` BF16 on GPU and their `[IMG]` prompt positions
+    img_embs: Option<DBuf>, img_pos: Vec<usize>,
 }
 /// what a slot's checkpoint (the state at the end of its last prompt) holds
 #[derive(Default)]
@@ -218,11 +221,27 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
             let Some((si, n)) = best else { break };
             let j = waiting.pop_front().unwrap();
             let h = &mut hist[si];
+            let mut img_embs: Option<DBuf> = None;
+            let mut img_pos: Vec<usize> = vec![];
+            if !j.r.images.is_empty() {
+                img_pos = j.r.prompt.iter().enumerate().filter_map(|(pi, &t)| if t == 10 { Some(pi) } else { None }).collect();
+                let need_enc = img_pos.last().map_or(false, |&last_p| last_p >= n);
+                if need_enc {
+                    match m.encode_images(&j.r.images) {
+                        Ok(buf) => img_embs = Some(buf),
+                        Err(e) => {
+                            if n == 0 { h.ck.clear(); }
+                            let _ = j.out.send(Ev::Err(format!("vision encode failed: {e}")));
+                            continue;
+                        }
+                    }
+                }
+            }
             if n == 0 { m.reset_slot(si)?; h.ck.clear(); } else { m.restore(si)?; }
             clock += 1; h.busy = true; h.salt = j.r.salt; h.used = clock;
             let seed = j.r.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ clock.wrapping_mul(0x9E3779B97F4A7C15));
             seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![],
-                at_ck: n > 0, rounds: 0, drafted: 0, accepted: 0 });
+                at_ck: n > 0, rounds: 0, drafted: 0, accepted: 0, img_embs, img_pos });
         }
         if seqs.is_empty() { continue; }
         let mut i = 0;
@@ -234,7 +253,14 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
             let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
             if fed < plen {
                 // the prompt goes on: redo the MTP cache entry of the checkpoint's last token with its real successor
-                if m.has_mtp() { m.mtp(&[Row { slot: si, tok: seqs[i].job.r.prompt[fed], pos: fed - 1 }], false, &[0])?; }
+                if m.has_mtp() {
+                    let row = [Row { slot: si, tok: seqs[i].job.r.prompt[fed], pos: fed - 1 }];
+                    if let (Some(buf), Ok(idx)) = (&seqs[i].img_embs, seqs[i].img_pos.binary_search(&fed)) {
+                        m.mtp_img(&row, false, &[0], buf.ptr, &[idx as i32], &[0])?;
+                    } else {
+                        m.mtp(&row, false, &[0])?;
+                    }
+                }
             } else {
                 let d = dists(&m, 0, &[cut_of(&seqs[i].job.r)])?;
                 let t = draw(&mut seqs[i], &d[0]);
@@ -252,16 +278,45 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
             let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
             let n = (plen - fed).min(m.mmax);
             let rows: Vec<Row> = (0..n).map(|k| Row { slot: si, tok: seqs[i].job.r.prompt[fed + k], pos: fed + k }).collect();
-            m.forward(&rows)?;
+            if let Some(buf) = &seqs[i].img_embs {
+                let mut src_idx = vec![];
+                let mut dst_row = vec![];
+                let lo = seqs[i].img_pos.partition_point(|&p| p < fed);
+                for idx in lo..seqs[i].img_pos.len() {
+                    let p = seqs[i].img_pos[idx];
+                    if p >= fed + n { break; }
+                    src_idx.push(idx as i32);
+                    dst_row.push((p - fed) as i32);
+                }
+                m.forward_img(&rows, buf.ptr, &src_idx, &dst_row)?;
+            } else {
+                m.forward(&rows)?;
+            }
             seqs[i].fed += n;
             let done = seqs[i].fed == plen;
             // MTP cache for every position whose successor is a prompt token
             let nm = if done { n - 1 } else { n };
             if m.has_mtp() && nm > 0 {
                 let mr: Vec<Row> = (0..nm).map(|k| Row { slot: si, tok: seqs[i].job.r.prompt[fed + k + 1], pos: fed + k }).collect();
-                m.mtp(&mr, false, &(0..nm).collect::<Vec<_>>())?;
+                let msrc: Vec<usize> = (0..nm).collect();
+                if let Some(buf) = &seqs[i].img_embs {
+                    let mut src_idx = vec![];
+                    let mut dst_row = vec![];
+                    let lo = seqs[i].img_pos.partition_point(|&p| p < fed + 1);
+                    for idx in lo..seqs[i].img_pos.len() {
+                        let p = seqs[i].img_pos[idx];
+                        if p >= fed + 1 + nm { break; }
+                        src_idx.push(idx as i32);
+                        dst_row.push((p - (fed + 1)) as i32);
+                    }
+                    m.mtp_img(&mr, false, &msrc, buf.ptr, &src_idx, &dst_row)?;
+                } else {
+                    m.mtp(&mr, false, &msrc)?;
+                }
             }
             if done {
+                seqs[i].img_embs = None;
+                seqs[i].img_pos.clear();
                 m.checkpoint(si, n - 1)?; hist[si].ck = seqs[i].job.r.prompt.clone();
                 let d = dists(&m, n - 1, &[cut_of(&seqs[i].job.r)])?;
                 let t = draw(&mut seqs[i], &d[0]);

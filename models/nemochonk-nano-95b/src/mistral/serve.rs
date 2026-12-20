@@ -140,6 +140,7 @@ impl Server {
             stop_ids: if flag(body, "ignore_eos") { vec![] } else { stop_ids(&self.tok) },
             think_end: None,     // the reply opens its own [THINK]; nothing starts inside one
             salt: salt_of(body),
+            images: vec![],
         })
     }
 
@@ -152,7 +153,12 @@ impl Server {
     }
 
     fn chat(&self, w: &mut TcpStream, body: &Json) -> std::io::Result<()> {
-        let (g, open_think) = match chat::render(&self.tok, body).and_then(|p| Ok((self.gen_request(body, p.ids, DEFAULT_MAX_TOKENS)?, p.open_think))) {
+        let (g, open_think) = match chat::render(&self.tok, body).and_then(|p| {
+            let mut g = self.gen_request(body, p.ids, DEFAULT_MAX_TOKENS)?;
+            if p.img_salt != 0 { g.salt = (g.salt ^ p.img_salt).wrapping_mul(0x100000001b3).max(1); }
+            g.images = p.images;
+            Ok((g, p.open_think))
+        }) {
             Ok(x) => x,
             Err(e) => return respond(w, 400, &err_body(&e)),
         };

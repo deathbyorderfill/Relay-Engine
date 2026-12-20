@@ -411,7 +411,7 @@ impl Engine for BatchEngine {
         let job = Job {
             r: GenRequest {
                 prompt: r.prompt.clone(), max_tokens: r.max_tokens, temperature: r.temperature,
-                stop_ids: r.stop_ids.clone(), top_p: r.top_p, top_k: r.top_k, seed: r.seed, min_p: r.min_p, think_end: r.think_end, salt: r.salt,
+                stop_ids: r.stop_ids.clone(), top_p: r.top_p, top_k: r.top_k, seed: r.seed, min_p: r.min_p, think_end: r.think_end, salt: r.salt, images: vec![],
             },
             out: otx, cancel: cancel.clone(), t0: Instant::now(), score_out: None,
         };

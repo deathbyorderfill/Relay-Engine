@@ -6,6 +6,7 @@
 //! sit immediately before the `[INST]` of the first user message.
 use super::tok::Tekken;
 use crate::json::{py_dumps, Json};
+use crate::server::ImageInput;
 
 pub const DEFAULT_EFFORT: &str = "high";
 
@@ -24,7 +25,7 @@ pub fn effort(v: Option<&Json>) -> Result<&'static str, String> {
     }
 }
 
-enum Part { Text(String), Think { text: String, closed: bool } }
+enum Part { Text(String), Think { text: String, closed: bool }, Image(ImageInput) }
 struct Call { id: String, name: String, args: String }
 enum Msg {
     System(String),
@@ -50,12 +51,25 @@ fn parts(c: Option<&Json>, role: &str, think: bool) -> Result<Vec<Part>, String>
             (_, Some("thinking")) if think => {
                 // `thinking` is a string (mistral_common) or a list of text chunks (Mistral API).
                 let t = match p.get("thinking") {
-                    Some(Json::Arr(_)) => parts(p.get("thinking"), role, false)?.into_iter().map(|x| match x { Part::Text(t) | Part::Think { text: t, .. } => t }).collect(),
+                    Some(Json::Arr(_)) => parts(p.get("thinking"), role, false)?.into_iter().filter_map(|x| match x { Part::Text(t) | Part::Think { text: t, .. } => Some(t), Part::Image(_) => None }).collect(),
                     _ => text("thinking")?,
                 };
                 out.push(Part::Think { text: t, closed: p.get("closed").and_then(|x| x.as_bool()).unwrap_or(true) });
             }
-            (_, t) => return Err(format!("{role} message: unsupported content part type `{}` (this server takes text only)", t.unwrap_or("?"))),
+            (_, Some("image_url")) if role == "user" => {
+                let url = p.get("image_url")
+                    .and_then(|u| u.get("url").and_then(|x| x.as_str()).or_else(|| u.as_str()))
+                    .ok_or("user message: image_url part without a string `url`")?;
+                let b64 = url.strip_prefix("data:")
+                    .and_then(|rest| rest.split_once(";base64,"))
+                    .map(|(_, data)| data)
+                    .ok_or("user message: image_url must be a base64 data URI (data:image/...;base64,...)")?;
+                let clean: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                let raw = crate::tok::b64_decode(&clean).map_err(|e| format!("user message: bad base64 image: {e}"))?;
+                let img = crate::nemo_vision::preprocess_image(&raw)?;
+                out.push(Part::Image(img));
+            }
+            (_, t) => return Err(format!("{role} message: unsupported content part type `{}` (this server takes text and user image_url)", t.unwrap_or("?"))),
         }
     }
     Ok(out)
@@ -73,7 +87,7 @@ fn append(dst: &mut Vec<Part>, src: Vec<Part>) {
         }
     }
 }
-fn text_of(p: Vec<Part>) -> String { p.into_iter().map(|x| match x { Part::Text(t) | Part::Think { text: t, .. } => t }).collect() }
+fn text_of(p: Vec<Part>) -> String { p.into_iter().filter_map(|x| match x { Part::Text(t) | Part::Think { text: t, .. } => Some(t), Part::Image(_) => None }).collect() }
 
 /// Tool-call arguments as the canonical JSON text: a JSON string is parsed and re-serialised the way Python's
 /// `json.dumps` does; nothing becomes `{}`; a string that is not JSON is kept, as a JSON string literal.
@@ -184,6 +198,10 @@ pub struct Prompt {
     pub effort: &'static str,
     /// The prompt ends inside an unclosed `[THINK]` (assistant prefix): the reply continues the reasoning.
     pub open_think: bool,
+    /// Preprocessed images in prompt order, matching `[IMG]` spans in `ids`.
+    pub images: Vec<ImageInput>,
+    /// Combined FNV-1a hash of all images in this prompt (0 when text-only), mixed into prefix-cache salt.
+    pub img_salt: u64,
 }
 
 /// Render an OpenAI-style chat request body (`messages`, `tools`, `tool_choice`, `reasoning_effort`,
@@ -202,6 +220,8 @@ pub fn render(tok: &Tekken, body: &Json) -> Result<Prompt, String> {
         Some(_) => return Err("tools must be a list".into()),
     };
     let mut ids = vec![c.bos];
+    let mut images: Vec<ImageInput> = vec![];
+    let mut img_salt = 0u64;
     let (mut first_user, mut open_think) = (true, false);
     let wrap = |ids: &mut Vec<u32>, open: u32, text: &str, close: u32| { ids.push(open); tok.encode_into(text, ids); ids.push(close); };
     for m in &msgs {
@@ -213,7 +233,23 @@ pub fn render(tok: &Tekken, body: &Json) -> Result<Prompt, String> {
                     if !tools.is_empty() { wrap(&mut ids, c.tools, &tools, c.tools_end); }
                     wrap(&mut ids, c.settings, &format!("{{\"reasoning_effort\": \"{effort}\"}}"), c.settings_end);
                 }
-                wrap(&mut ids, c.inst, match p.first() { Some(Part::Text(t)) => t, _ => "" }, c.inst_end);
+                ids.push(c.inst);
+                for part in p {
+                    match part {
+                        Part::Text(t) => tok.encode_into(t, &mut ids),
+                        Part::Image(im) => {
+                            let (hm, wm) = (im.hp / 2, im.wp / 2);
+                            for r in 0..hm {
+                                for _ in 0..wm { ids.push(c.img); }
+                                ids.push(if r + 1 < hm { c.img_break } else { c.img_end });
+                            }
+                            img_salt = (img_salt ^ im.hash).wrapping_mul(0x100000001b3).max(1);
+                            images.push(im.clone());
+                        }
+                        Part::Think { .. } => {}
+                    }
+                }
+                ids.push(c.inst_end);
             }
             Msg::Tool { content, .. } => wrap(&mut ids, c.results, content, c.results_end),
             Msg::Assistant { parts, calls, prefix } => {
@@ -223,6 +259,7 @@ pub fn render(tok: &Tekken, body: &Json) -> Result<Prompt, String> {
                     match p {
                         Part::Text(t) => tok.encode_into(if plain { t.trim_end_matches(' ') } else { t }, &mut ids),
                         Part::Think { text, closed } => { ids.push(c.think); tok.encode_into(text, &mut ids); if *closed { ids.push(c.think_end); } }
+                        Part::Image(_) => {}
                     }
                 }
                 for call in calls { ids.push(c.tool_calls); tok.encode_into(&call.name, &mut ids); ids.push(c.args); tok.encode_into(&call.args, &mut ids); }
@@ -231,5 +268,5 @@ pub fn render(tok: &Tekken, body: &Json) -> Result<Prompt, String> {
             }
         }
     }
-    Ok(Prompt { ids, effort, open_think })
+    Ok(Prompt { ids, effort, open_think, images, img_salt })
 }

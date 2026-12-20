@@ -109,9 +109,14 @@ pub struct Nemo {
     kprof: Option<std::cell::RefCell<Vec<(String, cuda::Event, cuda::Event)>>>,
     /// with NEMO_KPROF: (MoE layers, distinct experts used) since the last kprof_take
     kexp: std::cell::Cell<(u64, u64)>,
+    /// NEMO_VISION (default on when vision weights exist; disable with --no-vision or NEMO_VISION=0): Pixtral 30-layer ViT
+    vision: Option<crate::nemo_vision::NemoVision>,
+    img_ovr_src: DBuf,
+    img_ovr_dst: DBuf,
+    img_ovr: std::cell::Cell<Option<(u64, usize)>>,
 }
 
-const KERNELS: &[&str] = &["nm_embed", "nm_norm", "nm_read", "nm_write", "nm_add", "nm_q8", "nm_q8w", "nm_gemm", "nm_act", "nm_route", "nm_exp1", "nm_exp2",
+const KERNELS: &[&str] = &["nm_embed", "nm_embed_override", "nm_norm", "nm_read", "nm_write", "nm_add", "nm_q8", "nm_q8w", "nm_gemm", "nm_act", "nm_route", "nm_exp1", "nm_exp2",
     "nm_combine", "nm_gdp_conv", "nm_gdp_conv_fused", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_attn", "nm_idx_score", "nm_topk", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx2_sp", "nm_dx2_sp4", "nm_tr_w2_to_tmp", "nm_tr_w2_copyback", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gemv768_fp8", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2", "nm_gdp_rec9", "nm_deq4", "nm_syrk"];
 
 fn env_att_dense() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| env_bool("NEMO_ATT_DENSE", true)) }
@@ -145,10 +150,12 @@ impl Nemo {
         let full = nblk >= 40;
         spec.truncate(nblk);
         let want_mtp = full && env_bool("NEMO_MTP", true);
+        let want_vision = full && env_bool("NEMO_VISION", true) && v.info("vision_encoder.patch_conv.weight").is_some();
         let last_sub = spec.last().map(|s| s.0.max(s.3)).unwrap_or(0);
         let want = |n: &str| {
             if let Some(r) = n.strip_prefix("layers.") { return r.split('.').next().unwrap().parse::<usize>().unwrap() <= last_sub; }
             if n.starts_with("tok_embeddings.") { return true; }
+            if want_vision && crate::nemo_vision::NemoVision::is_vision_tensor(n) { return true; }
             full && (n.starts_with("output.") || n.starts_with("norm.") || n.starts_with("wide_residual_readout.") || (want_mtp && n.starts_with("mtp_")))
         };
         let need: usize = v.tensors.iter().filter(|t| want(&t.name)).map(|t| t.nbytes).sum();
@@ -462,6 +469,12 @@ impl Nemo {
             eprintln!("nemo: NVFP4 head copy for screening and drafting ({:.0} MB)", (c.bytes + sc.bytes) as f64 / 1e6);
             Some((c, sc, g[0]))
         } else { None };
+        let vision = if want_vision {
+            let vis = crate::nemo_vision::NemoVision::load(&w)?;
+            eprintln!("nemo: Pixtral vision encoder loaded (30 layers, 2x2 patch merger, 3.11 GiB BF16)");
+            Some(vis)
+        } else { None };
+        let (img_ovr_src, img_ovr_dst) = (DBuf::new(mmax * 4)?, DBuf::new(mmax * 4)?);
         let stage = std::cell::RefCell::new(cuda::Pinned::new(128 * 1024)?);
         Ok(Nemo { t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
             cap_alias: std::cell::RefCell::new(HashMap::new()), in_gemms: std::cell::Cell::new(false), fp4, _fp4_bufs: fp4_bufs, s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
@@ -471,6 +484,7 @@ impl Nemo {
             expert_a8: env_bool("NEMO_EXPERT_A8", true), expert_a8_2: env_bool("NEMO_EXPERT_A8_2", true), trunk_q8, kv8: env_bool("NEMO_KV8", true), sparse_w2, taps: std::cell::RefCell::new(None),
             stage,
             kexp: std::cell::Cell::new((0, 0)),
+            vision, img_ovr_src, img_ovr_dst, img_ovr: std::cell::Cell::new(None),
             kprof: if env_bool("NEMO_KPROF", false) { Some(std::cell::RefCell::new(vec![])) } else { None },
             prof: if env_bool("NEMO_PROF", false) { Some(std::cell::RefCell::new((Instant::now(), vec![]))) } else { None } })
     }
@@ -876,6 +890,22 @@ impl Nemo {
     /// Run the backbone over `rows` (rows of one sequence must be consecutive and in position order, continuing that
     /// sequence's state). Leaves the final-normed hidden states in hfin [m][3072].
     pub fn forward(&mut self, rows: &[Row]) -> R<()> { self.forward_x(rows, false) }
+    /// Prefill pass with optional vision embedding overrides (`src_idx[k]` in `img_ptr` -> row `dst_row[k]` in `rows`).
+    pub fn forward_img(&mut self, rows: &[Row], img_ptr: u64, src_idx: &[i32], dst_row: &[i32]) -> R<()> {
+        if src_idx.is_empty() { return self.forward(rows); }
+        self.img_ovr_src.upload(src_idx)?;
+        self.img_ovr_dst.upload(dst_row)?;
+        self.img_ovr.set(Some((img_ptr, src_idx.len())));
+        let res = self.forward_x(rows, false);
+        self.img_ovr.set(None);
+        res
+    }
+    pub fn has_vision(&self) -> bool { self.vision.is_some() }
+    pub fn encode_images(&self, images: &[crate::server::ImageInput]) -> R<DBuf> {
+        let vis = self.vision.as_ref().ok_or("model loaded without vision encoder (--no-vision / NEMO_VISION=0)")?;
+        let tc = self.tc.as_ref().ok_or("vision encoder requires NEMO_TC=1")?;
+        vis.encode_images(images, tc, self.mmax, self.skp.ptr, &self.s)
+    }
     /// Speculative verify pass: as `forward`, with at most SNAP + 1 rows per sequence, keeping a state snapshot after every
     /// row but the last. Follow with `commit(slot, accepted)` for each sequence.
     pub fn forward_spec(&mut self, rows: &[Row]) -> R<()> { self.forward_x(rows, true) }
@@ -946,6 +976,15 @@ impl Nemo {
     /// row src[i] of the last backbone pass (`from_mtp` false) or of the previous MTP pass (true). Leaves the MTP hidden
     /// states (whose logits predict the token at q+2) in hm, and writes the head's attention cache at position q.
     pub fn mtp(&mut self, rows: &[Row], from_mtp: bool, src: &[usize]) -> R<()> { self.mtp_ex(rows, from_mtp, src, true) }
+    pub fn mtp_img(&mut self, rows: &[Row], from_mtp: bool, src: &[usize], img_ptr: u64, src_idx: &[i32], dst_row: &[i32]) -> R<()> {
+        if src_idx.is_empty() { return self.mtp(rows, from_mtp, src); }
+        self.img_ovr_src.upload(src_idx)?;
+        self.img_ovr_dst.upload(dst_row)?;
+        self.img_ovr.set(Some((img_ptr, src_idx.len())));
+        let res = self.mtp_ex(rows, from_mtp, src, true);
+        self.img_ovr.set(None);
+        res
+    }
     pub fn mtp_ex(&mut self, rows: &[Row], from_mtp: bool, src: &[usize], sync: bool) -> R<()> {
         let m = rows.len();
         if self.mtp.is_none() { return Err("model loaded without the MTP head".into()); }
@@ -962,7 +1001,7 @@ impl Nemo {
         let hsrc = b.hs.ptr;
         if src.windows(2).all(|w| w[1] == w[0] + 1) { cuda::copy_d2d(hsrc, hbase + (src[0] * D * 2) as u64, m * D * 2, &self.s)?; }
         else { for (i, &r) in src.iter().enumerate() { cuda::copy_d2d(hsrc + (i * D * 2) as u64, hbase + (r * D * 2) as u64, D * 2, &self.s)?; } }
-        if self.graphs_on && m < TC_MIN && self.prof.is_none() && self.kprof.is_none() {
+        if self.graphs_on && m < TC_MIN && self.prof.is_none() && self.kprof.is_none() && self.img_ovr.get().is_none() {
             let key = (m, any_sparse);
             if !self.mtp_graphs.borrow().contains_key(&key) {
                 self.s.begin_capture()?;
@@ -982,6 +1021,10 @@ impl Nemo {
         let (r, hsrc, ld, n_) = (b.r.ptr, b.hs.ptr, D as i32, D as i32);
         let (emb, tokp) = (self.emb, b.tok.ptr);
         self.l("nm_embed", (m as u32, 1), 256, &mut args![emb, tokp, r])?;
+        if let Some((img_ptr, n_ovr)) = self.img_ovr.get() {
+            let (sp, dp) = (self.img_ovr_src.ptr, self.img_ovr_dst.ptr);
+            self.l("nm_embed_override", (n_ovr as u32, 1), 256, &mut args![img_ptr, sp, dp, r])?;
+        }
         self.norm(r, 3 * D, D, mt.norm_e, b.t1.ptr, D, m)?;
         self.norm(hsrc, D, D, mt.norm_h, b.t2.ptr, D, m)?;
         let (t1, t2, mc) = (b.t1.ptr, b.t2.ptr, b.mc.ptr);
@@ -1026,6 +1069,10 @@ impl Nemo {
         let b = &self.b;
         let (emb, tokp, r) = (self.emb, b.tok.ptr, b.r.ptr);
         self.l("nm_embed", (m as u32, 1), 256, &mut args![emb, tokp, r])?;
+        if let Some((img_ptr, n_ovr)) = self.img_ovr.get() {
+            let (sp, dp) = (self.img_ovr_src.ptr, self.img_ovr_dst.ptr);
+            self.l("nm_embed_override", (n_ovr as u32, 1), 256, &mut args![img_ptr, sp, dp, r])?;
+        }
         self.pm("setup");
         if self.fuse { return self.blocks_fused(m, ng, snap, any_sparse); }
         for bi in 0..self.blocks.len() {
@@ -1173,7 +1220,7 @@ impl Nemo {
             if snap { b.snaps.upload(&snaps)?; b.snapt.upload(&snapt)?; }
         }
         // decode-sized passes replay a captured graph: the launch sequence only depends on the pass shape
-        if self.graphs_on && m < TC_MIN && self.prof.is_none() && self.kprof.is_none() && self.taps.borrow().is_none() {
+        if self.graphs_on && m < TC_MIN && self.prof.is_none() && self.kprof.is_none() && self.taps.borrow().is_none() && self.img_ovr.get().is_none() {
             let key = (m, ng, snap, any_sparse);
             if !self.graphs.borrow().contains_key(&key) {
                 self.s.begin_capture()?;

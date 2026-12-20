@@ -36,6 +36,14 @@ extern "C" __global__ void nm_embed(const bf16* __restrict__ emb, const int* __r
     bf16* r = R + (size_t)blockIdx.x * 9216;
     for (int i = threadIdx.x; i < 3072; i += blockDim.x) { const bf16 v = e[i]; r[i] = v; r[3072 + i] = v; r[6144 + i] = v; }
 }
+// vision embedding override: overwrites R[dst_rows[k]] (all 3 wide streams) from img_embs[src_idx[k]].
+// grid n_ovr, block 256. Only launched on prefill chunks that contain [IMG] tokens (0 overhead on text!).
+extern "C" __global__ void nm_embed_override(const bf16* __restrict__ img_embs, const int* __restrict__ src_idx,
+                                             const int* __restrict__ dst_rows, bf16* __restrict__ R) { PDL_ENTRY
+    const bf16* e = img_embs + (size_t)src_idx[blockIdx.x] * 3072;
+    bf16* r = R + (size_t)dst_rows[blockIdx.x] * 9216;
+    for (int i = threadIdx.x; i < 3072; i += blockDim.x) { const bf16 v = e[i]; r[i] = v; r[3072 + i] = v; r[6144 + i] = v; }
+}
 
 // ---------------------------------------------------------------- RMSNorm (generic) and wide-residual read
 // out = bf16( x * rsqrt(mean(x^2) + eps) * w ), x already bf16.  grid m, block 256.  n <= 16384
