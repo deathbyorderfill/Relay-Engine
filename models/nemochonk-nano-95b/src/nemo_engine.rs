@@ -121,39 +121,52 @@ fn send(s: &mut Seq, t: u32) -> bool {
 }
 fn draw(s: &mut Seq, c: &[(u32, f32)]) -> u32 { let r = &s.job.r; sample(c, r.temperature, r.top_p, r.top_k, r.min_p, &mut s.rng) }
 
-/// MTP draft chain for the sequences in `who` = (seq index, row of its last hidden state in the backbone output). Each has
-/// `next` set. Also writes the MTP head's cache entry for that position. Fills `drafts` (as many as fit the context).
-fn draft(m: &mut Nemo, seqs: &mut [Seq], who: &[(usize, usize)]) -> R<()> {
-    if !m.has_mtp() || who.is_empty() { return Ok(()); }
-    for &(i, _) in who { seqs[i].drafts.clear(); }
-    let mut rows: Vec<Row> = who.iter().map(|&(i, _)| Row { slot: seqs[i].slot, tok: seqs[i].next.unwrap(), pos: m.slots[seqs[i].slot].len - 1 }).collect();
-    let mut src: Vec<usize> = who.iter().map(|&(_, r)| r).collect();
-    let mut live: Vec<usize> = who.iter().map(|&(i, _)| i).collect();
-    // a draft is only worth a verify row while the chain so far is likely enough to be accepted
+/// MTP draft chain for `live` sequences: step 0 runs `rows0` (from backbone `hfin` at `src0`), which may include
+/// catch-up positions before each sequence's latest position at `pick0[k]`. Subsequent steps chain from `b.hm`.
+fn draft_chain(m: &mut Nemo, seqs: &mut [Seq], rows0: Vec<Row>, src0: Vec<usize>, live0: Vec<usize>, pick0: Vec<usize>) -> R<()> {
+    if !m.has_mtp() || live0.is_empty() { return Ok(()); }
+    for &i in &live0 { seqs[i].drafts.clear(); }
     let conf = draft_conf();
+    let dmax = draft_max();
+    let (mut rows, mut src, mut live, mut pick) = (rows0, src0, live0, pick0);
     let mut cum: Vec<f32> = vec![1.0; live.len()];
-    for step in 0..draft_max() {
-        m.mtp(&rows, step > 0, &src)?;
-        let d = m.draft_tokens(rows.len())?;
+    for step in 0..dmax {
+        m.mtp_ex(&rows, step > 0, &src, false)?;
+        let d = m.draft_tokens_at(&pick)?;
         let (mut nrows, mut nsrc, mut nlive, mut ncum) = (vec![], vec![], vec![], vec![]);
         for (k, &i) in live.iter().enumerate() {
             let c = cum[k] * d[k].1;
             if c < conf { continue; }
             seqs[i].drafts.push(d[k].0);
+            let r = rows[pick[k]];
             // another step only while the drafted position stays inside the context
-            if rows[k].pos + 2 + 1 < m.maxpos { nrows.push(Row { slot: rows[k].slot, tok: d[k].0, pos: rows[k].pos + 1 }); nsrc.push(k); nlive.push(i); ncum.push(c); }
+            if step + 1 < dmax && r.pos + 2 + 1 < m.maxpos {
+                nrows.push(Row { slot: r.slot, tok: d[k].0, pos: r.pos + 1 });
+                nsrc.push(pick[k]); nlive.push(i); ncum.push(c);
+            }
         }
         cum = ncum;
         if nrows.is_empty() { break; }
+        pick = (0..nrows.len()).collect();
         rows = nrows; src = nsrc; live = nlive;
     }
     Ok(())
+}
+/// MTP draft chain for the sequences in `who` = (seq index, row of its last hidden state in the backbone output). Each has
+/// `next` set. Also writes the MTP head's cache entry for that position. Fills `drafts` (as many as fit the context).
+fn draft(m: &mut Nemo, seqs: &mut [Seq], who: &[(usize, usize)]) -> R<()> {
+    if !m.has_mtp() || who.is_empty() { return Ok(()); }
+    let rows: Vec<Row> = who.iter().map(|&(i, _)| Row { slot: seqs[i].slot, tok: seqs[i].next.unwrap(), pos: m.slots[seqs[i].slot].len - 1 }).collect();
+    let src: Vec<usize> = who.iter().map(|&(_, r)| r).collect();
+    let live: Vec<usize> = who.iter().map(|&(i, _)| i).collect();
+    let pick: Vec<usize> = (0..who.len()).collect();
+    draft_chain(m, seqs, rows, src, live, pick)
 }
 
 /// NEMO_DRAFT_MAX: longest MTP draft chain (<= SNAP)
 fn draft_max() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| env_usize("NEMO_DRAFT_MAX", 3).clamp(1, SNAP)) }
 /// NEMO_DRAFT_CONF: minimum cumulative draft probability for a draft token to be verified (0 = always draft all)
-fn draft_conf() -> f32 { static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("NEMO_DRAFT_CONF").ok().and_then(|x| x.parse().ok()).unwrap_or(0.2)) }
+fn draft_conf() -> f32 { static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("NEMO_DRAFT_CONF").ok().and_then(|x| x.parse().ok()).unwrap_or(0.30)) }
 
 /// NEMO_RTIME=1: average wall time of each phase of a verify step, printed every 200 steps (each phase ends synced)
 fn rtime(rows: usize, t: [f64; 5]) {
@@ -270,8 +283,10 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
             let cuts: Vec<Option<f32>> = dec.iter().zip(&width).flat_map(|(&i, &w)| std::iter::repeat(cut_of(&seqs[i].job.r)).take(w)).collect();
             let lg = dists(&m, 0, &cuts)?;
             let t_c = Instant::now();
-            let mut t_mtp = 0f64;
-            let mut again: Vec<(usize, usize)> = vec![];        // (seq, row of its last accepted hidden state)
+            let mut mtp_rows: Vec<Row> = vec![];
+            let mut mtp_src: Vec<usize> = vec![];
+            let mut mtp_live: Vec<usize> = vec![];
+            let mut mtp_pick: Vec<usize> = vec![];
             let mut ended: Vec<usize> = vec![];
             for (g, &i) in dec.iter().enumerate() {
                 let (f, w) = (first[g], width[g]);
@@ -287,20 +302,23 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
                 };
                 m.commit(s.slot, acc, w)?;
                 if !alive || m.slots[s.slot].len + 1 >= m.maxpos { ended.push(i); continue; }
-                // MTP cache entries of the newly confirmed positions (all but the last: that one is the next draft step)
-                if m.has_mtp() && acc > 1 {
+                // Fuse MTP catch-up entries (0..acc-1) and step-0 draft entry (acc-1) into one batched MTP pass
+                if m.has_mtp() {
                     let base = m.slots[s.slot].len - acc;
-                    let mr: Vec<Row> = (0..acc - 1).map(|k| Row { slot: s.slot, tok: s.drafts[k], pos: base + k }).collect();
-                    let t0 = Instant::now();
-                    m.mtp(&mr, false, &(f..f + acc - 1).collect::<Vec<_>>())?;
-                    t_mtp += t0.elapsed().as_secs_f64();
+                    for k in 0..acc - 1 {
+                        mtp_rows.push(Row { slot: s.slot, tok: s.drafts[k], pos: base + k });
+                        mtp_src.push(f + k);
+                    }
+                    mtp_rows.push(Row { slot: s.slot, tok: s.next.unwrap(), pos: base + acc - 1 });
+                    mtp_src.push(f + acc - 1);
+                    mtp_live.push(i);
+                    mtp_pick.push(mtp_rows.len() - 1);
                 }
-                again.push((i, f + acc - 1));
             }
             let t_d = Instant::now();
-            draft(&mut m, &mut seqs, &again)?;
+            draft_chain(&mut m, &mut seqs, mtp_rows, mtp_src, mtp_live, mtp_pick)?;
             let t_e = Instant::now();
-            rtime(rows.len(), [(t_b - t_a).as_secs_f64(), (t_c - t_b).as_secs_f64(), (t_d - t_c).as_secs_f64() - t_mtp, t_mtp, (t_e - t_d).as_secs_f64()]);
+            rtime(rows.len(), [(t_b - t_a).as_secs_f64(), (t_c - t_b).as_secs_f64(), (t_d - t_c).as_secs_f64(), 0.0, (t_e - t_d).as_secs_f64()]);
             ended.sort_unstable_by(|a, b| b.cmp(a));
             for i in ended { finish(seqs.swap_remove(i), &mut hist); }
         }

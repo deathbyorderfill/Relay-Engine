@@ -2735,19 +2735,27 @@ __device__ __forceinline__ void warp_fma4(float& acc, float w0, float w1, float 
     acc = fmaf(w0, a0.x, acc); acc = fmaf(w1, a0.y, acc);
     acc = fmaf(w2, a1.x, acc); acc = fmaf(w3, a1.y, acc);
 }
-__device__ __forceinline__ void warp_unpack_mx8_4(uint32_t word, float sc, float& w0, float& w1, float& w2, float& w3) {
+__device__ __forceinline__ void warp_unpack_mx8_4_raw(uint32_t word, float& w0, float& w1, float& w2, float& w3) {
     __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(word & 0xffffu), __NV_E4M3);
     __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(word >> 16), __NV_E4M3);
     const float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&h0));
     const float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&h1));
-    w0 = f0.x * sc; w1 = f0.y * sc; w2 = f1.x * sc; w3 = f1.y * sc;
+    w0 = f0.x; w1 = f0.y; w2 = f1.x; w3 = f1.y;
 }
-__device__ __forceinline__ void warp_unpack_fp4_4(uint32_t u16, float sc, float& w0, float& w1, float& w2, float& w3) {
+__device__ __forceinline__ void warp_unpack_mx8_4(uint32_t word, float sc, float& w0, float& w1, float& w2, float& w3) {
+    warp_unpack_mx8_4_raw(word, w0, w1, w2, w3);
+    w0 *= sc; w1 *= sc; w2 *= sc; w3 *= sc;
+}
+__device__ __forceinline__ void warp_unpack_fp4_4_raw(uint32_t u16, float& w0, float& w1, float& w2, float& w3) {
     __half2_raw h0 = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(u16 & 0xffu), __NV_E2M1);
     __half2_raw h1 = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)((u16 >> 8) & 0xffu), __NV_E2M1);
     const float2 f0 = __half22float2(*reinterpret_cast<__half2*>(&h0));
     const float2 f1 = __half22float2(*reinterpret_cast<__half2*>(&h1));
-    w0 = f0.x * sc; w1 = f0.y * sc; w2 = f1.x * sc; w3 = f1.y * sc;
+    w0 = f0.x; w1 = f0.y; w2 = f1.x; w3 = f1.y;
+}
+__device__ __forceinline__ void warp_unpack_fp4_4(uint32_t u16, float sc, float& w0, float& w1, float& w2, float& w3) {
+    warp_unpack_fp4_4_raw(u16, w0, w1, w2, w3);
+    w0 *= sc; w1 *= sc; w2 *= sc; w3 *= sc;
 }
 __device__ __forceinline__ void warp_unpack_bf16_4(uint32_t u0, uint32_t u1, float& w0, float& w1, float& w2, float& w3) {
     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u0));
@@ -2755,32 +2763,17 @@ __device__ __forceinline__ void warp_unpack_bf16_4(uint32_t u0, uint32_t u1, flo
     w0 = f0.x; w1 = f0.y; w2 = f1.x; w3 = f1.y;
 }
 __device__ __forceinline__ float warp_load_mx8_sc(const uint8_t* Ws_row, int kb, int lane) {
-    uint4 sc16 = make_uint4(0u, 0u, 0u, 0u);
-    if (lane == 0) sc16 = ldw16(Ws_row + (kb >> 5));
-    const int grp = lane >> 1; // 0..15
-    const uint32_t sx = __shfl_sync(0xffffffffu, sc16.x, 0);
-    const uint32_t sy = __shfl_sync(0xffffffffu, sc16.y, 0);
-    const uint32_t sz = __shfl_sync(0xffffffffu, sc16.z, 0);
-    const uint32_t sw = __shfl_sync(0xffffffffu, sc16.w, 0);
-    const uint32_t word = (grp < 8) ? ((grp < 4) ? sx : sy) : ((grp < 12) ? sz : sw);
-    const uint32_t sb = (word >> (8 * (grp & 3))) & 0xffu;
+    const uint32_t sb = __ldg(Ws_row + (kb >> 5) + (lane >> 1));
     return __uint_as_float(sb << 23);
 }
 __device__ __forceinline__ float warp_load_fp4_sc(const uint8_t* Ws_row, int kb, int lane) {
-    uint4 sc16 = make_uint4(0u, 0u, 0u, 0u);
-    if (lane < 2) sc16 = ldw16(Ws_row + (kb >> 4) + 16 * lane);
-    const int src = lane >> 4; // 0 for lanes 0..15, 1 for lanes 16..31
-    const int idx = lane & 15;
-    const uint32_t sx = __shfl_sync(0xffffffffu, sc16.x, src);
-    const uint32_t sy = __shfl_sync(0xffffffffu, sc16.y, src);
-    const uint32_t sz = __shfl_sync(0xffffffffu, sc16.z, src);
-    const uint32_t sw = __shfl_sync(0xffffffffu, sc16.w, src);
-    const uint32_t word = (idx < 8) ? ((idx < 4) ? sx : sy) : ((idx < 12) ? sz : sw);
-    return e4m3v((word >> (8 * (idx & 3))) & 0xffu);
+    const uint8_t sb = __ldg(Ws_row + (kb >> 4) + lane);
+    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)sb, __NV_E4M3);
+    return __half2float(*reinterpret_cast<const __half*>(&h));
 }
 
-template <int FMT, int M_MAX>
-__device__ __forceinline__ void tc_warp_dense_blk(uint4 (*sX)[64], const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, float ws2,
+template <int FMT, int M_MAX, int DB = 1>
+__device__ __forceinline__ void tc_warp_dense_blk(uint4 (*sX)[M_MAX][64], const uint8_t* __restrict__ W, const uint8_t* __restrict__ Ws, float ws2,
         const bf16* __restrict__ X, int ldx, float* __restrict__ Y, int ldy, int N, int K, int M, int bx, int z, int ks) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int r = bx * 8 + warp;
@@ -2803,13 +2796,16 @@ __device__ __forceinline__ void tc_warp_dense_blk(uint4 (*sX)[64], const uint8_t
         else { cw0 = ldw16(wr + (size_t)(k0 + 16 * lane) * 2); cw1 = ldw16(wr + (size_t)(k0 + 16 * lane + 8) * 2); }
     }
     PDL_WAIT;
+    int stage = 0;
 #pragma unroll 1
     for (int kb = k0; kb < k1; kb += 512) {
+        const int cur = (DB > 1) ? (stage & 1) : 0;
+        stage++;
         for (int i = tid; i < tot_u4; i += 256) {
             const int mm = i >> 6, c = i & 63;
             uint4 xv;
             asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(xv.x), "=r"(xv.y), "=r"(xv.z), "=r"(xv.w) : "l"(X + (size_t)mm * ldx + kb + c * 8));
-            sX[mm][warp_swz(c)] = xv;
+            sX[cur][mm][warp_swz(c)] = xv;
         }
         __syncthreads();
         uint4 nw0 = make_uint4(0u, 0u, 0u, 0u), nw1 = make_uint4(0u, 0u, 0u, 0u);
@@ -2822,35 +2818,55 @@ __device__ __forceinline__ void tc_warp_dense_blk(uint4 (*sX)[64], const uint8_t
             else { nw0 = ldw16(wr + (size_t)(kb + 512 + 16 * lane) * 2); nw1 = ldw16(wr + (size_t)(kb + 512 + 16 * lane + 8) * 2); }
         }
         if (valid_r) {
-            // 4-element streaming unpack: keeps only 4 live weight regs instead of 16 -> max SM occupancy at M=4..12!
-            const uint32_t* sXp = reinterpret_cast<const uint32_t*>(&sX[0][0]);
+            // 4-element streaming unpack; for FP4/MX8 every lane's 16 weights share one csc, so apply csc once after the 16-elt dot
+            const uint32_t* sXp = reinterpret_cast<const uint32_t*>(&sX[cur][0][0]);
+            if constexpr (FMT == 1 || FMT == 3) {
+                float d[M_MAX];
 #pragma unroll
-            for (int q = 0; q < 4; q++) {
-                float w0, w1, w2, w3;
-                if (FMT == 3) {
-                    const uint32_t wq = (q == 0) ? cw0.x : ((q == 1) ? cw0.y : ((q == 2) ? cw0.z : cw0.w));
-                    warp_unpack_mx8_4(wq, csc, w0, w1, w2, w3);
-                } else if (FMT == 1) {
-                    const uint32_t u16 = (q < 2) ? (cw4.x >> (16 * q)) : (cw4.y >> (16 * (q - 2)));
-                    warp_unpack_fp4_4(u16, csc, w0, w1, w2, w3);
-                } else {
+                for (int m = 0; m < M_MAX; m++) d[m] = 0.f;
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    float w0, w1, w2, w3;
+                    if constexpr (FMT == 3) {
+                        const uint32_t wq = (q == 0) ? cw0.x : ((q == 1) ? cw0.y : ((q == 2) ? cw0.z : cw0.w));
+                        warp_unpack_mx8_4_raw(wq, w0, w1, w2, w3);
+                    } else {
+                        const uint32_t u16 = (q < 2) ? (cw4.x >> (16 * q)) : (cw4.y >> (16 * (q - 2)));
+                        warp_unpack_fp4_4_raw(u16, w0, w1, w2, w3);
+                    }
+                    const int idx = (q < 2) ? sx_idx0 : sx_idx1;
+                    const int sub = (q & 1) * 2;
+#pragma unroll
+                    for (int m = 0; m < M_MAX; m++) {
+                        if (m < M) {
+                            const uint2 x2 = *reinterpret_cast<const uint2*>(sXp + (m * 64 + idx) * 4 + sub);
+                            warp_fma4(d[m], w0, w1, w2, w3, x2.x, x2.y);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int m = 0; m < M_MAX; m++) if (m < M) acc[m] = fmaf(d[m], csc, acc[m]);
+            } else {
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    float w0, w1, w2, w3;
                     const uint32_t u0 = (q == 0) ? cw0.x : ((q == 1) ? cw0.z : ((q == 2) ? cw1.x : cw1.z));
                     const uint32_t u1 = (q == 0) ? cw0.y : ((q == 1) ? cw0.w : ((q == 2) ? cw1.y : cw1.w));
                     warp_unpack_bf16_4(u0, u1, w0, w1, w2, w3);
-                }
-                const int idx = (q < 2) ? sx_idx0 : sx_idx1;
-                const int sub = (q & 1) * 2;
+                    const int idx = (q < 2) ? sx_idx0 : sx_idx1;
+                    const int sub = (q & 1) * 2;
 #pragma unroll
-                for (int m = 0; m < M_MAX; m++) {
-                    if (m < M) {
-                        const uint2 x2 = *reinterpret_cast<const uint2*>(sXp + (m * 64 + idx) * 4 + sub);
-                        warp_fma4(acc[m], w0, w1, w2, w3, x2.x, x2.y);
+                    for (int m = 0; m < M_MAX; m++) {
+                        if (m < M) {
+                            const uint2 x2 = *reinterpret_cast<const uint2*>(sXp + (m * 64 + idx) * 4 + sub);
+                            warp_fma4(acc[m], w0, w1, w2, w3, x2.x, x2.y);
+                        }
                     }
                 }
             }
         }
         cw0 = nw0; cw1 = nw1; cw4 = nw4; csc = nsc;
-        __syncthreads();
+        if constexpr (DB == 1) __syncthreads();
     }
     if (!valid_r) return;
 #pragma unroll
@@ -2877,22 +2893,24 @@ __device__ __forceinline__ void tc_warp_dense_blk(uint4 (*sX)[64], const uint8_t
 
 #define TCWD(FMT, MM) extern "C" __global__ void __launch_bounds__(256, 4) tc_warp_dense_f##FMT##_m##MM( \
         const uint8_t* W, const uint8_t* Ws, float ws2, const bf16* X, int ldx, float* Y, int ldy, int N, int K, int M) { \
-    PDL_LAUNCH; __shared__ __align__(16) uint4 sX[MM][64]; \
-    tc_warp_dense_blk<FMT, MM>(sX, W, Ws, ws2, X, ldx, Y, ldy, N, K, M, blockIdx.x, blockIdx.y, gridDim.y); }
+    constexpr int DB = (MM <= 8) ? 2 : 1; \
+    PDL_LAUNCH; __shared__ __align__(16) uint4 sX[DB][MM][64]; \
+    tc_warp_dense_blk<FMT, MM, DB>(sX, W, Ws, ws2, X, ldx, Y, ldy, N, K, M, blockIdx.x, blockIdx.y, gridDim.y); }
 TCWD(0, 1) TCWD(0, 4) TCWD(0, 8) TCWD(0, 12) TCWD(0, 16) TCWD(0, 24) TCWD(0, 32)
 TCWD(1, 1) TCWD(1, 4) TCWD(1, 8) TCWD(1, 12) TCWD(1, 16) TCWD(1, 24) TCWD(1, 32)
 TCWD(3, 1) TCWD(3, 4) TCWD(3, 8) TCWD(3, 12) TCWD(3, 16) TCWD(3, 24) TCWD(3, 32)
 
 template <int MM>
 __device__ __forceinline__ void tc_warp_multi_mix_impl(const MultiArgs& a, const bf16* __restrict__ X, int ldx, int K, int M) {
-    __shared__ __align__(16) uint4 sX[MM][64];
+    constexpr int DB = (MM <= 8) ? 2 : 1;
+    __shared__ __align__(16) uint4 sX[DB][MM][64];
     int i = 0;
     while (i + 1 < a.nmat && (int)blockIdx.x >= a.m[i + 1].b0) i++;
     const MultiMat& mm = a.m[i];
     const int local = blockIdx.x - mm.b0, nb = (mm.n + 7) / 8;
-    if (mm.fmt == 0) tc_warp_dense_blk<0, MM>(sX, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, local / nb, mm.ks);
-    else if (mm.fmt == 1) tc_warp_dense_blk<1, MM>(sX, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, local / nb, mm.ks);
-    else tc_warp_dense_blk<3, MM>(sX, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, local / nb, mm.ks);
+    if (mm.fmt == 0) tc_warp_dense_blk<0, MM, DB>(sX, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, local / nb, mm.ks);
+    else if (mm.fmt == 1) tc_warp_dense_blk<1, MM, DB>(sX, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, local / nb, mm.ks);
+    else tc_warp_dense_blk<3, MM, DB>(sX, mm.w, mm.s, mm.ws2, X, ldx, mm.y, mm.ldy, mm.n, K, M, local % nb, local / nb, mm.ks);
 }
 #define TCWM(MM) extern "C" __global__ void __launch_bounds__(256, 4) tc_warp_multi_mix_m##MM( \
         const MultiArgs a, const bf16* X, int ldx, int K, int M) { \
