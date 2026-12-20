@@ -109,7 +109,7 @@ pub struct Tc {
     /// use the tensor-core kernels from 1 row (warp_t_maxm = 0). Class 0 (FP4 head screen, drafter) keeps warp_maxm.
     warp_w_maxm: usize,
     warp_t_maxm: usize,
-    warp_sub: usize,
+    pub warp_sub: usize,
     pub cls: std::cell::Cell<u8>,
     warp_moe_maxm: usize,
     /// FERRITE_MOE_CHUNK: tokens per routed-expert entry on the SF4D prefill kernels (0 = chunk_m, i.e. 128)
