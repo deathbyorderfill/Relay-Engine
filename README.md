@@ -1,6 +1,18 @@
-# Relay Engine
+<p align="center">
+  <img src="docs/assets/hero.png" alt="Neural Relay">
+</p>
 
-One zero-dependency Rust + CUDA inference engine for the NVIDIA DGX Spark (GB10, `sm_121a`), with one folder per model.
+<p align="center">
+  <strong>One zero-dependency Rust + CUDA inference engine for NVIDIA DGX Spark (GB10, <code>sm_121a</code>).</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/CUDA-sm__121a-76B900?style=flat&colorA=222222&logo=nvidia&logoColor=white" alt="CUDA sm_121a">
+  <img src="https://img.shields.io/badge/DGX%20Spark-GB10%20240%20GB%2Fs-22D3EE?style=flat&colorA=222222" alt="DGX Spark GB10">
+  <img src="https://img.shields.io/badge/deps-zero-34D399?style=flat&colorA=222222" alt="Zero Dependencies">
+  <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20tok%2Fs%20prose-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
+</p>
 
 ```
 engine/                 shared core: CUDA driver bindings, weight loader, tensor-core GEMM library, HTTP/serving helpers, tokenizer utils
@@ -9,6 +21,27 @@ models/                 production models (promoted from demobuilds); one folder
 scripts/demobuild.sh    create / list / drop demobuilds
 docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 ```
+
+## Promoted Models
+
+### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
+
+240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² activation-sparse column-major routed expert W2 (`531 GB/s` effective) + fused MTP speculative decoding with exact verification on a single NVIDIA DGX Spark GB10 (240 GB/s):
+
+<p align="center">
+  <img src="docs/assets/nemochonk-benchmark.png" alt="NemoChonk Nano 95B-A7B DGX Spark Benchmarks" width="900" />
+</p>
+
+| Metric (Single DGX Spark GB10, `T=1.0`) | 8-bit Trunk | Previous NVFP4 | **Current (`main`)** |
+|---|---:|---:|---:|
+| **Prose (4-prompt, seed 7)** | 50.4 tok/s | 58.0 tok/s | **79.5 tok/s** |
+| **Prose (single stream)** | — | 59.6 tok/s | **84.6 tok/s** *(86.4 greedy)* |
+| **Code (single stream)** | 57.5 tok/s | 73.4 tok/s | **104.3 tok/s** *(101.2 greedy)* |
+| **Math (single stream)** | 74.9 tok/s | 88.4 tok/s | **130.4 tok/s** *(120.8 greedy)* |
+| **4-Stream Aggregate** | — | 90.2 tok/s | **131.4 tok/s** *(158.3 greedy)* |
+| **Prefill (256 rows)** | — | 741 tok/s | **1,350 tok/s** |
+| **GSM8K-200** | 194/200 | 195/200 | **195/200 (97.5%)** |
+| **Decode-path loss (`mix1500`)** | 2.01527 | 2.02386 | **2.02229** |
 
 ## On the Spark
 
@@ -21,6 +54,4 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 
 `main` holds the engine and every promoted model; it builds one binary, `target/release/relay`. A model in progress lives
 on its own branch, `demo/<model>`, checked out at `~/relay/demobuilds/<model>`, where it is built, served and optimised until it
-passes docs/PROMOTE.md and is merged.
-
-Models in progress: NemoChonk Nano 95B-A7B Preview (`demo/nemochonk`).
+passes `docs/PROMOTE.md` and is merged.
