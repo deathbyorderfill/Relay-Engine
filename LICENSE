@@ -1,45 +1,55 @@
-Relay Engine — Proprietary License
+Relay Engine — Source-Available License
 Copyright (c) 2026 deathbyorderfill (https://github.com/deathbyorderfill). All rights reserved.
+
+This is not an open-source licence. You may use this software as it is; changing it or passing it on needs the
+owner's written permission, and it must always stay credited to its owner.
 
 1. Ownership
    This repository and everything in it (source code, kernels, scripts, documentation, benchmarks, images and any
-   other material, together "the Software") is the property of the copyright holder. It is proprietary. It is not
-   open source, and no licence is granted by publishing it.
+   other material, together "the Software") is the property of the copyright holder.
 
-2. No use without written consent
-   Unless you hold prior written consent from the copyright holder, you may NOT:
-     a. use, run, build or deploy the Software, in whole or in part, for any purpose;
-     b. copy, clone, download, mirror or otherwise reproduce the Software, beyond what clause 3 allows;
-     c. modify, translate, port or adapt it, or create derivative works based on it;
-     d. distribute, publish, sublicense, sell, rent, lend or otherwise make it available to anyone;
-     e. include it, or any part of it, in another product, service, model, data set or code base, including using it
-        to train, fine-tune or evaluate machine-learning models;
-     f. remove or change this licence or any copyright notice.
+2. What you may do without asking
+     a. View, download and clone the Software.
+     b. Fork it on GitHub.
+     c. Build it, run it and use it, unmodified, for your own purposes, including at work.
+   In every copy and fork, this licence and all copyright and authorship notices must stay in place, unchanged.
 
-3. What is allowed without asking
-   You may view the Software on GitHub, and use GitHub's own features on it as GitHub's Terms of Service require
-   for public repositories (for example viewing and forking within GitHub). A fork made that way is covered by this
-   licence in full: it gives you no right to use, run, modify or redistribute the Software outside GitHub's own
-   display of it.
+3. What needs written permission first
+   Unless you hold prior written permission from the copyright holder, you may NOT:
+     a. modify, translate, port or adapt the Software, or create derivative works based on it, including inside a fork;
+     b. redistribute the Software, changed or unchanged, in source or built form: publishing it elsewhere, mirroring
+        it, shipping it in or with another product or service, selling, renting or sublicensing it. Forking on GitHub
+        under clause 2 is not redistribution;
+     c. include it, or any part of it, in another code base, product, model or data set.
 
-4. Getting consent
-   Consent is given only in writing by the copyright holder, case by case, and may carry conditions. Ask by opening
-   an issue on https://github.com/deathbyorderfill/Relay-Engine or by contacting the owner through their GitHub
-   profile. Silence is not consent. Consent given to one person or for one purpose does not extend to another.
+4. No relabelling, no passing off
+   With or without permission under clause 3, you may never:
+     a. remove, hide or change this licence, the copyright notice or the owner's name;
+     b. rename or rebrand the Software, or any part of it, as a different project;
+     c. present the Software, or any work based on it, as your own or as someone else's work;
+     d. use the names "Relay Engine" or "deathbyorderfill" to suggest the owner endorses you or your work.
+   Any permitted change or redistribution must say clearly that it is based on Relay Engine by deathbyorderfill and link to
+   https://github.com/deathbyorderfill/Relay-Engine.
 
-5. Contributions
+5. Getting permission
+   Permission is given only in writing by the copyright holder, case by case, and may carry conditions. Ask by opening
+   an issue on https://github.com/deathbyorderfill/Relay-Engine or by contacting the owner through their GitHub profile. Silence is not permission. Permission
+   given to one person or for one purpose does not extend to another.
+
+6. Contributions
    If you send a change (pull request, patch, issue with code), you agree that the copyright holder may use, modify
    and relicense it as part of the Software without owing you anything, and you confirm you have the right to send it.
+   Preparing such a change in a fork, in order to offer it to the owner, is allowed.
 
-6. Third-party material
+7. Third-party material
    Model weights, tokenizers and other material that belong to third parties are not part of the Software and are
    not covered by this licence. They remain under their own owners' terms.
 
-7. Termination
-   Any use outside this licence, or outside the terms of a written consent, ends every permission you had at once.
-   You must then stop using the Software and delete every copy you hold.
+8. Termination
+   Breaking any term of this licence, or of a written permission, ends every permission you had at once. You must
+   then stop using the Software and delete every copy you hold.
 
-8. No warranty, no liability
+9. No warranty, no liability
    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
    THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
    COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR

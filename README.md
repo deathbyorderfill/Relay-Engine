@@ -73,6 +73,6 @@ passes `docs/PROMOTE.md` and is merged.
 
 ## License
 
-Proprietary, all rights reserved. This repository is public to be read, not to be reused: using, cloning, copying,
-modifying or redistributing any part of it needs written consent from the owner first. See [LICENSE](LICENSE); to ask,
-open an issue.
+Source-available, all rights reserved. You may view, clone, fork, build and use this software as it is. Modifying it
+or redistributing it needs written permission from the owner first, and it may never be relabelled or presented as
+someone else's work. See [LICENSE](LICENSE); to ask, open an issue.
