@@ -141,6 +141,7 @@ impl Server {
             think_end: None,     // the reply opens its own [THINK]; nothing starts inside one
             salt: salt_of(body),
             images: vec![],
+            client: None,
         })
     }
 
@@ -157,6 +158,7 @@ impl Server {
             let mut g = self.gen_request(body, p.ids, DEFAULT_MAX_TOKENS)?;
             if p.img_salt != 0 { g.salt = (g.salt ^ p.img_salt).wrapping_mul(0x100000001b3).max(1); }
             g.images = p.images;
+            g.client = w.try_clone().ok().map(Arc::new);
             Ok((g, p.open_think))
         }) {
             Ok(x) => x,
@@ -227,10 +229,11 @@ impl Server {
         if ["logprobs", "prompt_logprobs", "echo", "suffix"].iter().any(|k| !matches!(body.get(k), None | Some(Json::Null | Json::Bool(false)))) {
             return respond(w, 400, &err_body("logprobs, prompt_logprobs, echo and suffix are not supported"));
         }
-        let g = match self.prompt_ids(body).and_then(|ids| if ids.is_empty() { Err("prompt is empty".into()) } else { self.gen_request(body, ids, 16) }) {
+        let mut g = match self.prompt_ids(body).and_then(|ids| if ids.is_empty() { Err("prompt is empty".into()) } else { self.gen_request(body, ids, 16) }) {
             Ok(g) => g,
             Err(e) => return respond(w, 400, &err_body(&e)),
         };
+        g.client = w.try_clone().ok().map(Arc::new);
         let stream = flag(body, "stream");
         let show_special = body.get("skip_special_tokens").and_then(|x| x.as_bool()) == Some(false);
         let stops: Vec<String> = match body.get("stop") {

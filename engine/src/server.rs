@@ -28,7 +28,28 @@ pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub tempera
                        /// prefixes with requests of the same salt.
                        pub salt: u64,
                        /// Optional preprocessed images matching `[IMG]` spans in `prompt`.
-                       pub images: Vec<ImageInput> }
+                       pub images: Vec<ImageInput>,
+                       /// The client's connection: an engine checks it while no tokens flow (queue, prefill) and drops the
+                       /// request when the client has gone. None = nobody to watch.
+                       pub client: Option<std::sync::Arc<TcpStream>> }
+impl GenRequest {
+    pub fn client_gone(&self) -> bool { self.client.as_deref().map_or(false, peer_gone) }
+}
+
+extern "C" { fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize; }
+/// Has the other side closed (or reset) this connection? Looks without waiting and without taking any data, and leaves the
+/// socket's blocking mode alone (it is shared with the thread that writes the reply).
+pub fn peer_gone(c: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    const MSG_PEEK: i32 = 2;
+    const MSG_DONTWAIT: i32 = 0x40;
+    let mut b = [0u8; 1];
+    match unsafe { recv(c.as_raw_fd(), b.as_mut_ptr(), 1, MSG_PEEK | MSG_DONTWAIT) } {
+        0 => true,
+        n if n > 0 => false,
+        _ => !matches!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+    }
+}
 /// Exact scoring result of a prompt: per prompt position i >= 1, log P(prompt[i] | prompt[..i]) with the argmax token and
 /// its log-probability at that position; then the generated tokens with the same three values.
 #[derive(Default, Clone)]
@@ -190,7 +211,7 @@ impl Server {
                              top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(0.95) as f32,
                              top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(20),
                              seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64), min_p: 0.0,
-                             think_end: if eff != "off" { self.think_end } else { None }, salt: salt_of(&body), images: vec![] };
+                             think_end: if eff != "off" { self.think_end } else { None }, salt: salt_of(&body), images: vec![], client: None };
         let thinking = eff != "off";
         let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
         let tools = body.get("tools").and_then(|x| x.as_arr()).unwrap_or(&[]);
@@ -421,7 +442,7 @@ impl Server {
             top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
             top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(0),
             seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64),
-            min_p: 0.0, think_end: None, salt: salt_of(&body), images: vec![],
+            min_p: 0.0, think_end: None, salt: salt_of(&body), images: vec![], client: None,
         };
         let req_num = REQ_ID.fetch_add(1, Ordering::Relaxed);
         let id = format!("cmpl-ferrite{:016x}", req_num);

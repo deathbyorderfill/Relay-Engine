@@ -5,7 +5,7 @@ use crate::cuda::DBuf;
 use crate::nemo::{Nemo, Row, SNAP, VOCAB};
 use crate::server::{Engine, GenRequest, GenStats};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -98,11 +98,13 @@ impl Engine for NemoEngine {
         self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone() }).map_err(|_| "engine stopped".to_string())?;
         let mut open = true;
         loop {
-            match orx.recv() {
+            match orx.recv_timeout(std::time::Duration::from_millis(250)) {
                 Ok(Ev::Tok(t)) => { if open && !emit(t) { open = false; cancel.store(true, Ordering::Relaxed); } }
                 Ok(Ev::Done(s)) => return Ok(s),
                 Ok(Ev::Err(e)) => return Err(e),
-                Err(_) => return Err("engine dropped the request".into()),
+                // no token for a while: still queued or reading the prompt; stop that when the client has left
+                Err(RecvTimeoutError::Timeout) => if open && r.client_gone() { open = false; cancel.store(true, Ordering::Relaxed); },
+                Err(RecvTimeoutError::Disconnected) => return Err("engine dropped the request".into()),
             }
         }
     }

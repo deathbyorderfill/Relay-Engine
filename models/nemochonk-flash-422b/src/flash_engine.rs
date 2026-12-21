@@ -2,7 +2,7 @@
 use crate::flash::{NemoFlash, Row, VOCAB};
 use crate::server::{Engine, GenRequest, GenStats};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -114,11 +114,13 @@ impl Engine for FlashEngine {
         self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone() }).map_err(|_| "engine stopped".to_string())?;
         let mut open = true;
         loop {
-            match orx.recv() {
+            match orx.recv_timeout(std::time::Duration::from_millis(250)) {
                 Ok(Ev::Tok(t)) => { if open && !emit(t) { open = false; cancel.store(true, Ordering::Relaxed); } }
                 Ok(Ev::Done(s)) => return Ok(s),
                 Ok(Ev::Err(e)) => return Err(e),
-                Err(_) => return Err("engine dropped the request".into()),
+                // no token for a while: still queued or reading the prompt; stop that when the client has left
+                Err(RecvTimeoutError::Timeout) => if open && r.client_gone() { open = false; cancel.store(true, Ordering::Relaxed); },
+                Err(RecvTimeoutError::Disconnected) => return Err("engine dropped the request".into()),
             }
         }
     }
@@ -126,6 +128,11 @@ impl Engine for FlashEngine {
 
 fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
     while let Ok(job) = rx.recv() {
+        // The client left while this waited its turn: skip it before it touches the prefix cache.
+        if job.cancel.load(Ordering::Relaxed) || job.r.client_gone() {
+            eprintln!("flash-req: prompt={} dropped: the client left while it was queued", job.r.prompt.len());
+            continue;
+        }
         let t0 = Instant::now();
         let r = &job.r;
         if r.prompt.is_empty() || r.prompt.len() + 2 >= m.maxpos {
@@ -141,6 +148,7 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             Err(e) => { let _ = job.out.send(Ev::Err(e.to_string())); continue; }
         };
         if job.cancel.load(Ordering::Relaxed) {
+            eprintln!("flash-req: prompt={} cached={} stopped after {:.2}s of prefill: the client left", r.prompt.len(), cached, t0.elapsed().as_secs_f64());
             let _ = job.out.send(Ev::Done(GenStats { prefill_s: t0.elapsed().as_secs_f64(), decode_s: 0.0, rounds: 0, drafted: 0, accepted: 0, cached: cached as u64 }));
             continue;
         }
@@ -250,5 +258,74 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
                 cached: cached as u64,
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod client_gone_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (c, l.accept().unwrap().0)
+    }
+    fn req(client: TcpStream) -> GenRequest {
+        GenRequest { prompt: vec![1, 2, 3], max_tokens: 4, temperature: 0.0, stop_ids: vec![], top_p: 1.0, top_k: 0, seed: None, min_p: 0.0,
+                     think_end: None, salt: 0, images: vec![], client: Some(Arc::new(client)) }
+    }
+    /// A stand-in for the GPU thread: "reads the prompt" for `ms` unless cancelled, then sends one token.
+    fn engine(ms: u64) -> (FlashEngine, Receiver<bool>) {
+        let (tx, rx) = channel::<Job>();
+        let (seen_tx, seen_rx) = channel();
+        std::thread::spawn(move || while let Ok(j) = rx.recv() {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_millis(ms) && !j.cancel.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(10)); }
+            let c = j.cancel.load(Ordering::Relaxed);
+            let _ = seen_tx.send(c);
+            if !c { let _ = j.out.send(Ev::Tok(7)); }
+            let _ = j.out.send(Ev::Done(GenStats::default()));
+        });
+        (FlashEngine { tx: Mutex::new(tx) }, seen_rx)
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_prefill_stops_it() {
+        for reset in [false, true] {
+            let (mut c, s) = pair();
+            if reset { let mut s2 = s.try_clone().unwrap(); s2.write_all(b"unread").unwrap(); std::thread::sleep(Duration::from_millis(50)); }  // unread data turns the close into a reset
+            let (e, seen) = engine(10_000);
+            let r = req(s);
+            let t0 = Instant::now();
+            let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = c.flush(); drop(c); });
+            e.generate(&r, &mut |_| panic!("no token expected")).unwrap();
+            h.join().unwrap();
+            assert!(seen.recv().unwrap());
+            assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_waiting_client_is_kept_and_its_socket_still_blocks() {
+        let (mut c, s) = pair();
+        let (e, seen) = engine(1200);
+        let r = req(s.try_clone().unwrap());
+        c.write_all(b"x").unwrap();                       // bytes waiting to be read are not a disconnect
+        let mut got = vec![];
+        e.generate(&r, &mut |t| { got.push(t); true }).unwrap();
+        assert!(!seen.recv().unwrap());
+        assert_eq!(got, vec![7]);
+        let mut b = [0u8; 1];
+        use std::io::Read;
+        (&s).read_exact(&mut b).unwrap();                 // and they are still there
+        assert_eq!(&b, b"x");
+        let h = std::thread::spawn(move || (&s).read(&mut [0u8; 1]).map(|n| n));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!h.is_finished(), "the shared socket was left non-blocking");
+        drop(c);
+        assert_eq!(h.join().unwrap().unwrap(), 0);
     }
 }
