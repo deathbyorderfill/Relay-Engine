@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/DGX%20Spark-GB10%20240%20GB%2Fs-22D3EE?style=flat&colorA=222222" alt="DGX Spark GB10">
   <img src="https://img.shields.io/badge/deps-zero-34D399?style=flat&colorA=222222" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20tok%2Fs%20prose-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
+  <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%20830%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
   <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
 </p>
 
@@ -25,13 +26,13 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 
 ## Promoted Models
 
+<p align="center">
+  <img src="docs/assets/nemochonk-benchmark.png" alt="Single Spark Builds — NemoChonk Nano 95B-A7B and Flash 422B-A24B DGX Spark Benchmarks" width="900" />
+</p>
+
 ### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
 
 240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² activation-sparse column-major routed expert W2 (`531 GB/s` effective) + fused MTP speculative decoding with exact verification + built-in **Pixtral/Mistral-5 Vision** (on by default; pass `--no-vision` or `NEMO_VISION=0` to disable) on a single NVIDIA DGX Spark GB10 (240 GB/s):
-
-<p align="center">
-  <img src="docs/assets/nemochonk-benchmark.png" alt="NemoChonk Nano 95B-A7B DGX Spark Benchmarks" width="900" />
-</p>
 
 | Metric (Single DGX Spark GB10, `T=1.0`) | 8-bit Trunk | Previous NVFP4 | **Current (`main`)** |
 |---|---:|---:|---:|
@@ -43,6 +44,19 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 | **Prefill (256 rows)** | — | 741 tok/s | **1,350 tok/s** |
 | **GSM8K-200** | 194/200 | 195/200 | **195/200 (97.5%)** |
 | **Decode-path loss (`mix1500`)** | 2.01527 | 2.02386 | **2.02229** |
+
+### NemoChonk Flash 422B-A24B (`demo/nemochonk`)
+
+Losslessly dead-neuron-pruned 16 early Clamped-ReLU² MoE layers (`-17.1 GiB` in `H16-NVFP2-Dual-G64`) + 2-row/warp fused-`H16` MoE decode & 8-warp smem Tensor-Core prefill + 16-head MQA FlashAttention + 376-matrix GPU GPTQ `LM3` / hardware `NVFP4` dual-trunk checkpoint + Depth-6 MTP + N-gram speculative decoding with **256K context** on a single NVIDIA DGX Spark GB10:
+
+| Metric (Single DGX Spark GB10, `MMAX=1024`) | Unpruned Baseline | **Pruned `NVFP4` (`LM3=0`)** | **Pruned `GPTQ-LM3` (`LM3=1`)** |
+|---|---:|---:|---:|
+| **Weights / Free RAM (`256K` ctx)** | 109.5 GiB / ~8 GiB | **94.3 GiB / 16.2 GiB** | **92.4 GiB / 18.3 GiB** |
+| **Code / Edit / Math / Prose (`mass=0.85`)** | — | 34.0 / **38.1** / **36.8** / 31.6 tok/s | **40.8** / 29.6 / 35.3 / **32.7** tok/s |
+| **Prose / Math (`mass=0.75`)** | — | **46.3** / 36.4 tok/s | **38.8** / **39.8** tok/s |
+| **GSM8K-200 Accuracy & Decode** | 195/200 @ 38.8 tok/s | — | **195/200 (97.5%) @ 40.9 tok/s** *(2.94 tok/rd)* |
+| **Peak Prefill (`M=1024`)** | ~330 tok/s | **830 tok/s** *(2.5×)* | **590 tok/s** *(2.7× faster TTFT)* |
+| **Decode-path loss (`mix1500`)** | — | **2.0739** *(Top-1 60.31%)* | 2.1012 *(Top-1 60.37%)* |
 
 ### Qwen4-35B-A3B + DFlash2 ([`models/qwen4-35b-a3b/`](models/qwen4-35b-a3b/README.md))
 
