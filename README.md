@@ -45,7 +45,7 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 | **GSM8K-200** | 194/200 | 195/200 | **195/200 (97.5%)** |
 | **Decode-path loss (`mix1500`)** | 2.01527 | 2.02386 | **2.02229** |
 
-### NemoChonk Flash 422B-A24B (`demo/nemochonk`)
+### NemoChonk Flash 422B-A24B ([`models/nemochonk-flash-422b/`](models/nemochonk-flash-422b/README.md))
 
 Losslessly dead-neuron-pruned 16 early Clamped-ReLU² MoE layers (`-17.1 GiB` in `H16-NVFP2-Dual-G64`) + 2-row/warp fused-`H16` MoE decode & 8-warp smem Tensor-Core prefill + 16-head MQA FlashAttention + 376-matrix GPU GPTQ `LM3` / hardware `NVFP4` dual-trunk checkpoint + Depth-6 MTP + N-gram speculative decoding with **256K context** on a single NVIDIA DGX Spark GB10:
 

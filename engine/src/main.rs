@@ -11,6 +11,8 @@ mod json;
 #[path = "../../models/nemochonk-nano-95b/src/nemo.rs"] mod nemo;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_vision.rs"] mod nemo_vision;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_engine.rs"] mod nemo_engine;
+#[path = "../../models/nemochonk-flash-422b/src/flash.rs"] mod flash;
+#[path = "../../models/nemochonk-flash-422b/src/flash_engine.rs"] mod flash_engine;
 mod safetensors;
 mod server;
 mod tc;
@@ -31,7 +33,8 @@ fn usage() -> ! {
   Qwen4-35B-A3B:  serve [addr] [model] [view] | q4-oracle | q4-chat-check | test-rowseq | test-prefilldet
                   test-dflash | test-tree | test-tools | bench-pass | head-err | tokenize | chat-render | serve-echo
   NemoChonk-95B:  nemo-serve <dir> [addr] [--no-vision] | nemo-selftest | nemo-score | nemo-bench | nemo-head-err | nemo-capture
-                  nemo-gemm-bench | nemo-taps | nemo-gen | mistral-test | mistral-tokenize | mistral-chat-render | mistral-serve-echo");
+                  nemo-gemm-bench | nemo-taps | nemo-gen | mistral-test | mistral-tokenize | mistral-chat-render | mistral-serve-echo
+  NemoChonk-422B: flash-serve <dir> [addr] | flash-bench | flash-spec-bench | flash-route-probe | flash-score | flash-capture | flash-gen");
     std::process::exit(2)
 }
 
@@ -256,6 +259,14 @@ fn nemo_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano")
 }
 
+/// flash-serve <model dir> [addr]: OpenAI-compatible API for NemoChonk Flash 422B NVFP2+NVFP4.
+fn flash_serve(dir: &str, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+    drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another server running?"))?);
+    let engine = flash_engine::FlashEngine::start(dir)?;
+    eprintln!("flash: serving on http://{addr}");
+    mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-flash-422b-nvfp2")
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 { usage(); }
@@ -298,6 +309,17 @@ fn main() {
         "nemo-capture" => nemo::cli_capture(&a[2], &a[3], &a[4]),
         "nemo-selftest" => nemo::cli_selftest(&a[2], &a[3]),
         "nemo-gen" => nemo::cli_gen(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16), flag("--step")),
+        "flash-serve" => flash_serve(&a[2], a.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:30001")),
+        "flash-bench" => flash::cli_bench(&a[2], a.get(3).and_then(|x| x.parse().ok()).unwrap_or(64)),
+        "flash-route-probe" => flash::cli_route_probe(&a[2]),
+        "flash-spec-bench" => flash::cli_spec_bench(&a[2]),
+        "flash-score" => flash::cli_score(&a[2], &a[3]),
+        "flash-capture" => flash::cli_capture(
+            &a[2], &a[3], &a[4],
+            a.get(5).and_then(|x| x.parse().ok()).unwrap_or(16),
+            a.get(6).and_then(|x| x.parse().ok()).unwrap_or(1024),
+        ),
+        "flash-gen" => flash::cli_gen(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(128)),
         "test-tools" => tools::selftest(),
         "test-tc" => tc::test(&arg_view),
         "test-qsa" => model::test_qsa(),

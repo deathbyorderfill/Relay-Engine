@@ -1,0 +1,254 @@
+//! OpenAI-compatible serving engine for NemoChonk Flash 422B-A24B NVFP2+NVFP4 with built-in MTP speculative decoding.
+use crate::flash::{NemoFlash, Row, VOCAB};
+use crate::server::{Engine, GenRequest, GenStats};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+enum Ev { Tok(u32), Done(GenStats), Err(String) }
+struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool> }
+pub struct FlashEngine { tx: Mutex<Sender<Job>> }
+
+fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 { let mut x = self.0; x ^= x << 13; x ^= x >> 7; x ^= x << 17; self.0 = x; x }
+    fn unif(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 }
+}
+
+fn sample_cands(cands: &[(u32, f32)], r: &GenRequest, rng: &mut Rng) -> u32 {
+    let (mut bi, mut bv) = (0u32, f32::NEG_INFINITY);
+    for &(i, v) in cands {
+        if v > bv || (v == bv && i < bi) { bv = v; bi = i; }
+    }
+    if r.temperature <= 0.0 { return bi; }
+    let cut = (if r.min_p > 0.0 { r.min_p.max(1e-9) } else { 1e-9f32 }).ln() * r.temperature;
+    let mut c: Vec<(u32, f64)> = cands.iter()
+        .filter(|&&(_, v)| v - bv >= cut)
+        .map(|&(i, v)| (i, (((v - bv) / r.temperature) as f64).exp()))
+        .collect();
+    c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+    if r.top_k > 0 { c.truncate(r.top_k); }
+    if r.top_p < 1.0 {
+        let tot: f64 = c.iter().map(|x| x.1).sum();
+        let (mut acc, mut keep) = (0.0, c.len());
+        for (i, x) in c.iter().enumerate() {
+            acc += x.1;
+            if acc >= r.top_p as f64 * tot { keep = i + 1; break; }
+        }
+        c.truncate(keep);
+    }
+    let tot: f64 = c.iter().map(|x| x.1).sum();
+    let mut u = rng.unif() * tot;
+    for &(i, p) in &c { u -= p; if u <= 0.0 { return i; } }
+    c.last().map(|x| x.0).unwrap_or(bi)
+}
+
+fn sample_batch(m: &NemoFlash, first: usize, w: usize, r: &GenRequest, rng: &mut Rng) -> Result<Vec<u32>, String> {
+    if r.temperature <= 0.0 {
+        return m.argmax_batch(first, w).map_err(|e| e.to_string());
+    }
+    // Fast GPU min_p candidate filter (~0.08 ms vs ~25 ms downloading full 7.3 MB logits!)
+    let cut = if r.min_p > 0.0 { -(r.min_p.max(1e-9)).ln() * r.temperature + 1e-3 } else { 40.0 };
+    if let Ok(Some(cands)) = m.candidates_batch(first, w, cut) {
+        return Ok(cands.iter().map(|c| sample_cands(c, r, rng)).collect());
+    }
+    let lg = m.logits_batch(first, w).map_err(|e| e.to_string())?;
+    Ok((0..w).map(|k| sample_logits(&lg[k * VOCAB..(k + 1) * VOCAB], r, rng)).collect())
+}
+fn sample_logits(lg: &[f32], r: &GenRequest, rng: &mut Rng) -> u32 {
+    let (mut bi, mut bv) = (0u32, f32::NEG_INFINITY);
+    for (i, &v) in lg.iter().enumerate() {
+        if v > bv { bv = v; bi = i as u32; }
+    }
+    if r.temperature <= 0.0 { return bi; }
+    let cut = (if r.min_p > 0.0 { r.min_p.max(1e-9) } else { 1e-9f32 }).ln() * r.temperature;
+    let mut c: Vec<(u32, f64)> = lg.iter().enumerate()
+        .filter(|(_, &v)| v - bv >= cut)
+        .map(|(i, &v)| (i as u32, (((v - bv) / r.temperature) as f64).exp()))
+        .collect();
+    c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+    if r.top_k > 0 { c.truncate(r.top_k); }
+    if r.top_p < 1.0 {
+        let tot: f64 = c.iter().map(|x| x.1).sum();
+        let (mut acc, mut keep) = (0.0, c.len());
+        for (i, x) in c.iter().enumerate() {
+            acc += x.1;
+            if acc >= r.top_p as f64 * tot { keep = i + 1; break; }
+        }
+        c.truncate(keep);
+    }
+    let tot: f64 = c.iter().map(|x| x.1).sum();
+    let mut u = rng.unif() * tot;
+    for &(i, p) in &c { u -= p; if u <= 0.0 { return i; } }
+    c.last().map(|x| x.0).unwrap_or(bi)
+}
+
+impl FlashEngine {
+    pub fn start(dir: &str) -> Result<FlashEngine, String> {
+        let (tx, rx) = channel::<Job>();
+        let (rtx, rrx) = channel::<Result<(), String>>();
+        let dir = dir.to_string();
+        std::thread::spawn(move || {
+            let maxpos = env_usize("FLASH_MAXPOS", 262144);
+            let mmax = env_usize("FLASH_MMAX", 256);
+            let inst_id = crate::mistral::tok::Tekken::load(&dir).ok().map(|t| t.ctl.inst);
+            let m = match NemoFlash::load(&dir, 1, maxpos, mmax) {
+                Ok(m) => m,
+                Err(e) => { let _ = rtx.send(Err(e.to_string())); return; }
+            };
+            let _ = rtx.send(Ok(()));
+            run(m, rx, inst_id);
+        });
+        rrx.recv().map_err(|e| e.to_string())??;
+        Ok(FlashEngine { tx: Mutex::new(tx) })
+    }
+}
+
+impl Engine for FlashEngine {
+    fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
+        let (otx, orx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone() }).map_err(|_| "engine stopped".to_string())?;
+        let mut open = true;
+        loop {
+            match orx.recv() {
+                Ok(Ev::Tok(t)) => { if open && !emit(t) { open = false; cancel.store(true, Ordering::Relaxed); } }
+                Ok(Ev::Done(s)) => return Ok(s),
+                Ok(Ev::Err(e)) => return Err(e),
+                Err(_) => return Err("engine dropped the request".into()),
+            }
+        }
+    }
+}
+
+fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
+    while let Ok(job) = rx.recv() {
+        let t0 = Instant::now();
+        let r = &job.r;
+        if r.prompt.is_empty() || r.prompt.len() + 2 >= m.maxpos {
+            let _ = job.out.send(Ev::Err(format!("prompt length {} out of range (maxpos={})", r.prompt.len(), m.maxpos)));
+            continue;
+        }
+        // Detect system-prompt + tools prefix boundary (right after first [INST]) so new chats reuse it!
+        let sys_split = inst_id.and_then(|iid| {
+            r.prompt.iter().position(|&t| t == iid).and_then(|p| if p >= 128 && p + 1 < r.prompt.len() { Some(p + 1) } else { None })
+        });
+        let (last_idx, cached) = match m.prefill_cached_cancel(0, &r.prompt, sys_split, Some(&job.cancel)) {
+            Ok(x) => x,
+            Err(e) => { let _ = job.out.send(Ev::Err(e.to_string())); continue; }
+        };
+        if job.cancel.load(Ordering::Relaxed) {
+            let _ = job.out.send(Ev::Done(GenStats { prefill_s: t0.elapsed().as_secs_f64(), decode_s: 0.0, rounds: 0, drafted: 0, accepted: 0, cached: cached as u64 }));
+            continue;
+        }
+        let mut rng = Rng(r.seed.unwrap_or_else(|| (t0.elapsed().as_nanos() as u64) ^ 0x9e3779b97f4a7c15).max(1));
+        let mut next_tok = match sample_batch(&m, last_idx, 1, r, &mut rng) {
+            Ok(v) => v[0],
+            Err(e) => { let _ = job.out.send(Ev::Err(e)); continue; }
+        };
+        let t_first = Instant::now();
+        let mut gen = 1usize;
+        let mut rounds = 0u64;
+        let mut drafted = 0u64;
+        let mut accepted = 0u64;
+        let _ = job.out.send(Ev::Tok(next_tok));
+
+        let mut history = r.prompt.clone();
+        history.push(next_tok);
+        let mut drafts = if (m.has_mtp() || m.ngram_on) && gen < r.max_tokens && !r.stop_ids.contains(&next_tok) {
+            match m.draft_hybrid(&[Row { slot: 0, tok: next_tok, pos: r.prompt.len() - 1 }], &[last_idx], &history) {
+                Ok(d) => d,
+                Err(_) => vec![],
+            }
+        } else { vec![] };
+
+        let mut err = None;
+        let mut last_base = 0usize;
+        let mut last_acc = 0usize;
+        while gen < r.max_tokens && !r.stop_ids.contains(&next_tok) && !job.cancel.load(Ordering::Relaxed) {
+            let base = m.slots[0].len;
+            if base + 1 >= m.maxpos { break; }
+            let mut rows = Vec::with_capacity(1 + drafts.len());
+            rows.push(Row { slot: 0, tok: next_tok, pos: base });
+            for (k, &dt) in drafts.iter().enumerate() {
+                if base + 1 + k < m.maxpos { rows.push(Row { slot: 0, tok: dt, pos: base + 1 + k }); }
+            }
+            let w = rows.len();
+            rounds += 1;
+            drafted += (w - 1) as u64;
+            let fwd = if w > 1 { m.forward_spec(&rows) } else { m.forward(&rows) };
+            if let Err(e) = fwd { err = Some(e.to_string()); break; }
+
+            let preds: Vec<u32> = match sample_batch(&m, 0, w, r, &mut rng) {
+                Ok(v) => v,
+                Err(e) => { err = Some(e); break; }
+            };
+
+            let mut acc = 1usize;
+            let mut stop = false;
+            loop {
+                let t = preds[acc - 1];
+                let _ = job.out.send(Ev::Tok(t));
+                history.push(t);
+                gen += 1;
+                let hit = acc < w && t == drafts[acc - 1];
+                if hit { acc += 1; accepted += 1; }
+                if r.stop_ids.contains(&t) || gen >= r.max_tokens { stop = true; next_tok = t; break; }
+                if !hit { next_tok = t; break; }
+            }
+            if w > 1 {
+                if let Err(e) = m.commit(0, acc, w) { err = Some(e.to_string()); break; }
+            }
+            last_base = base;
+            last_acc = acc;
+            if stop || job.cancel.load(Ordering::Relaxed) || m.slots[0].len + 2 >= m.maxpos { break; }
+            if m.has_mtp() || m.ngram_on {
+                let mut mrows = Vec::with_capacity(acc);
+                let mut msrc = Vec::with_capacity(acc);
+                for k in 0..acc - 1 {
+                    mrows.push(Row { slot: 0, tok: drafts[k], pos: base + k });
+                    msrc.push(k);
+                }
+                mrows.push(Row { slot: 0, tok: next_tok, pos: base + acc - 1 });
+                msrc.push(acc - 1);
+                drafts = match m.draft_hybrid(&mrows, &msrc, &history) { Ok(d) => d, Err(e) => { err = Some(e.to_string()); break; } };
+            }
+        }
+        // Save end-of-turn checkpoint (prompt + generated assistant tokens) so Turn 2 in Anvil is 100% cached!
+        if err.is_none() && !job.cancel.load(Ordering::Relaxed) && last_acc > 0 && m.slots[0].len > r.prompt.len() && m.slots[0].len <= history.len() {
+            if m.has_mtp() && last_acc > 1 {
+                let mut mrows = Vec::with_capacity(last_acc - 1);
+                let mut msrc = Vec::with_capacity(last_acc - 1);
+                for k in 0..last_acc - 1 {
+                    mrows.push(Row { slot: 0, tok: history[last_base + k + 1], pos: last_base + k });
+                    msrc.push(k);
+                }
+                let _ = m.mtp_step(&mrows, false, &msrc);
+            }
+            let ck_len = m.slots[0].len;
+            let _ = m.save_ck(0, last_acc - 1, history[..ck_len].to_vec());
+        }
+        if let Some(e) = err {
+            let _ = job.out.send(Ev::Err(e));
+        } else {
+            let now = Instant::now();
+            let pf_s = (t_first - t0).as_secs_f64();
+            let dec_s = (now - t_first).as_secs_f64();
+            eprintln!(
+                "flash-req: prompt={} cached={} prefill={:.2}s | gen={} in {:.2}s ({:.1} tok/s) | rds={} acc={}/{} temp={:.2}",
+                r.prompt.len(), cached, pf_s, gen, dec_s, gen as f64 / dec_s.max(1e-6), rounds, accepted, drafted, r.temperature
+            );
+            let _ = job.out.send(Ev::Done(GenStats {
+                prefill_s: pf_s,
+                decode_s: dec_s,
+                rounds,
+                drafted,
+                accepted,
+                cached: cached as u64,
+            }));
+        }
+    }
+}
