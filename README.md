@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/DGX%20Spark-GB10%20240%20GB%2Fs-22D3EE?style=flat&colorA=222222" alt="DGX Spark GB10">
   <img src="https://img.shields.io/badge/deps-zero-34D399?style=flat&colorA=222222" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20prose%20%7C%203430%20prefill-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
-  <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%20830%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
+  <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%201065%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
   <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
   <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-103%20edit%20%7C%2089%20math%20%7C%20195%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
 </p>
@@ -53,14 +53,18 @@ Decode rows were measured on 2026-12-19; the "Previous" prefill values are `main
 
 Losslessly dead-neuron-pruned 16 early Clamped-ReLU² MoE layers (`-17.1 GiB` in `H16-NVFP2-Dual-G64`) + 2-row/warp fused-`H16` MoE decode & 8-warp smem Tensor-Core prefill + 16-head MQA FlashAttention + 376-matrix GPU GPTQ `LM3` / hardware `NVFP4` dual-trunk checkpoint + Depth-6 MTP + N-gram speculative decoding with **256K context** on a single NVIDIA DGX Spark GB10:
 
-| Metric (Single DGX Spark GB10, `MMAX=1024`) | Unpruned Baseline | **Pruned `NVFP4` (`LM3=0`)** | **Pruned `GPTQ-LM3` (`LM3=1`)** |
+| Metric (Single DGX Spark GB10) | Unpruned Baseline | **Pruned `NVFP4` (`LM3=0`)** | **Pruned `GPTQ-LM3` (`LM3=1`)** |
 |---|---:|---:|---:|
-| **Weights / Free RAM (`256K` ctx)** | 109.5 GiB / ~8 GiB | **94.3 GiB / 16.2 GiB** | **92.4 GiB / 18.3 GiB** |
+| **Weights / Free RAM (`256K` ctx)** | 109.5 GiB / ~8 GiB | **94.3 GiB / 13.8 GiB** *(`MMAX=4096`; 16.4 at 1024)* | **92.4 GiB / 18.3 GiB** *(`MMAX=1024`)* |
 | **Code / Edit / Math / Prose (`mass=0.85`)** | — | 34.0 / **38.1** / **36.8** / 31.6 tok/s | **40.8** / 29.6 / 35.3 / **32.7** tok/s |
 | **Prose / Math (`mass=0.75`)** | — | **46.3** / 36.4 tok/s | **38.8** / **39.8** tok/s |
-| **GSM8K-200 Accuracy & Decode** | 195/200 @ 38.8 tok/s | — | **195/200 (97.5%) @ 40.9 tok/s** *(2.94 tok/rd)* |
-| **Peak Prefill (`M=1024`)** | ~330 tok/s | **830 tok/s** *(2.5×)* | **590 tok/s** *(2.7× faster TTFT)* |
+| **Served, greedy: Prose / Code / Math / Edit (`mass=0.80`)** | — | 27.1 / 31.6 / **43.6** / 39.3 tok/s | — |
+| **GSM8K-200 Accuracy & Decode** | 195/200 @ 38.8 tok/s | 193/200 (96.5%) @ 37.9 tok/s *(`mass=0.80`)* | **195/200 (97.5%) @ 40.9 tok/s** *(2.94 tok/rd)* |
+| **Prefill, 4096-row passes** | ~330 tok/s *(1024 rows)* | **1,065 tok/s** *(served, 6K prompt; previously 766)* | **806 tok/s** *(engine-level; previously 590 peak)* |
+| **Served prefill (0.8K / 28K / 90K prompt)** | — | 648 / **1,048** / **994** tok/s *(previously 810 / 675 / 461)* | — |
 | **Decode-path loss (`mix1500`)** | — | **2.0739** *(Top-1 60.31%)* | 2.1012 *(Top-1 60.37%)* |
+
+Served rows, prefill rows and the `NVFP4` GSM8K result were measured on 2026-12-21; the other rows are from the original promotion. Prompts under about 1K tokens read slower than before (exact activations instead of 4-bit ones). Details: [model README](models/nemochonk-flash-422b/README.md).
 
 ### Qwen4-35B-A3B + DFlash2 ([`models/qwen4-35b-a3b/`](models/qwen4-35b-a3b/README.md))
 

@@ -39,6 +39,8 @@ const S_BYTES: usize = N_GDP * GDP_H * 64 * 128 * 4;     // 50.0 MiB per slot (F
 const T_BYTES: usize = N_GDP * 3 * GDP_C * 2;            // 6.45 MiB per slot (BF16)
 
 fn env_usize(n: &str, d: usize) -> usize { std::env::var(n).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
+/// FLASH_PF bits, for passes of more than 31 rows (PF_SYNC: every pass)
+const PF_MOE: usize = 1; const PF_REC: usize = 2; const PF_ATT: usize = 4; const PF_MTP: usize = 8; const PF_EXACT: usize = 16; const PF_SYNC: usize = 32;
 fn env_f32(n: &str, d: f32) -> f32 { std::env::var(n).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
 fn env_bool(n: &str, d: bool) -> bool { std::env::var(n).map(|x| x != "0").unwrap_or(d) }
 fn sig(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
@@ -140,7 +142,7 @@ pub struct Row { pub slot: usize, pub tok: u32, pub pos: usize }
 struct Bufs {
     emb_fp8_st: DBuf, emb_sc_st: DBuf,
     r: DBuf, xmix: DBuf, xsc: DBuf, xffn: DBuf,
-    u: DBuf, ab: DBuf, yc: DBuf, nn: DBuf, mo: DBuf,
+    u: DBuf, ab: DBuf, yc: DBuf, yb: DBuf, est: DBuf, nn: DBuf, mo: DBuf,
     h1: DBuf, fo: DBuf, ro: DBuf,
     rl: DBuf, ids: DBuf, wts: DBuf,
     z: DBuf, zh: DBuf, ea: DBuf, eo: DBuf, ey: DBuf, eyn: DBuf,
@@ -163,6 +165,10 @@ const KERNELS: &[&str] = &[
     "nf_lm_head_fp8_batch", "nf_lm_head_fp4_batch", "nf_gemm_lm3", "nf_gemm_lm3_gdp4", "nf_gemm_lm3_m16", "nf_gemm_lm3_gdp4_m16", "nf_tc_lm3", "nf_tc_lm3_gdp4", "nf_tc_exp1_fp2", "nf_tc_exp2_fp2", "nf_top32_screen", "nf_argmax_conf", "nf_candidates",
 ];
 
+/// kernels/nemo_flash_pf.cu: name, dynamic shared memory
+const PF_KERNELS: &[(&str, i32)] = &[("fp_tiles", 0), ("fp_fill", 0), ("fp_e1", 64 * 272), ("fp_e2", 64 * 128 * 4), ("fp_t4", 2 * 128 * (80 + 272)), ("fp_rec", 0),
+    ("fp_rec_norm", 0), ("fp_score", 2 * 128 * 272), ("fp_topk", 0), ("fp_attn", 16 * 4112 + 256 * 80)];
+
 pub struct NemoFlash {
     tc: crate::tc::Tc,
     skp: DBuf,
@@ -174,7 +180,9 @@ pub struct NemoFlash {
     pub overlap: bool,
     _dev: Device,
     pub s: Stream,
-    _m: Module,
+    _m: Module, _mpf: Module,
+    /// the slot and first position of a pass over one sequence
+    one: std::cell::Cell<Option<(usize, usize)>>,
     f: HashMap<&'static str, Func>,
     view: View, // keeps mmap alive for host-staged tok_embeddings (frees 1.46 GiB GPU RAM!)
     _w: Weights,
@@ -205,6 +213,10 @@ pub struct NemoFlash {
     pub route_mass: f32,
     pub route_min_rel: f32,
     pub prof_on: bool,
+    kprof: bool,
+    kms: std::cell::RefCell<HashMap<String, (f64, usize)>>,
+    /// FLASH_PF: prefill paths in use (PF_* bits; 0 = the older ones)
+    pub pf: usize,
     prof_ms: std::cell::RefCell<HashMap<&'static str, f64>>,
     prof_nexp: std::cell::Cell<(u64, u64)>,
     cap: std::cell::RefCell<Option<CapState>>,
@@ -214,7 +226,7 @@ impl NemoFlash {
     pub fn load(dir: &str, nslot: usize, maxpos: usize, mmax: usize) -> R<NemoFlash> {
         let t0 = Instant::now();
         let dev = Device::open(0)?;
-        cuda::set_pdl_paused(!env_bool("FLASH_PDL", false));
+        cuda::set_pdl_paused(!env_bool("FLASH_PDL", true));
         let v = View::open(&PathBuf::from(dir))?;
 
         let pat: Vec<char> = PATTERN.chars().collect();
@@ -296,6 +308,8 @@ impl NemoFlash {
         let m = Module::load(cuda::cubin("nemo_flash"))?;
         let mut f = HashMap::new();
         for k in KERNELS { f.insert(*k, m.func(k)?); }
+        let mpf = Module::load(cuda::cubin("nemo_flash_pf"))?;
+        for (k, sm) in PF_KERNELS { let fx = mpf.func(k)?; if *sm > 0 { fx.set_max_dyn_smem(*sm)?; } f.insert(*k, fx); }
         let tc = crate::tc::Tc::load()?;
         let skp = DBuf::new(64 * 1024 * 1024)?;
         let skp2 = DBuf::new(16 * 1024 * 1024)?;
@@ -485,7 +499,7 @@ impl NemoFlash {
         }
 
         let pmax = mmax * 10;
-        let score_rows = 8usize.min(mmax);
+        let score_rows = 64usize.min(mmax);
         let b = Bufs {
             emb_fp8_st: DBuf::new(mmax * D)?,
             emb_sc_st: DBuf::new(mmax * (D / 64) * 2)?,
@@ -496,6 +510,8 @@ impl NemoFlash {
             u: DBuf::new(mmax * GDP_U * 2)?,
             ab: DBuf::new(mmax * GDP_AB * 2)?,
             yc: DBuf::new(mmax * GDP_C * 2)?,
+            yb: DBuf::new(mmax * GDP_G * 4)?,
+            est: DBuf::new(513 * 4)?,
             nn: DBuf::new(mmax * GDP_G * 2)?,
             mo: DBuf::new(mmax * D * 2)?,
             h1: DBuf::new(mmax * H_DENSE * 2)?,
@@ -510,7 +526,7 @@ impl NemoFlash {
             eo: DBuf::new(pmax * MOE_L * 4)?,
             ey: DBuf::new(mmax * MOE_L * 2)?,
             eyn: DBuf::new(mmax * MOE_L * 2)?,
-            ent: DBuf::new(512 * 3 * 4)?,
+            ent: DBuf::new((512 + pmax / 64 + 1) * 3 * 4)?,
             prs: DBuf::new(pmax * 4)?,
             nexp: DBuf::new(4)?,
             qin: DBuf::new(mmax * D * 2)?,
@@ -571,7 +587,7 @@ impl NemoFlash {
             tc, skp, s2, skp2, side: std::cell::Cell::new(false),
             ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?,
             overlap: env_bool("FLASH_OVERLAP", true),
-            _dev: dev, s, _m: m, f, view: v, _w: w, _w_gptq: w_gptq, blocks, gdp, att, mtp,
+            _dev: dev, s, _m: m, _mpf: mpf, one: std::cell::Cell::new(None), f, view: v, _w: w, _w_gptq: w_gptq, blocks, gdp, att, mtp,
             head, e4m3_lut, readout, slots, b,
             mmax, maxpos, cpos, n_att,
             graphs: std::cell::RefCell::new(HashMap::new()),
@@ -581,6 +597,9 @@ impl NemoFlash {
             head4_rescore: env_bool("FLASH_HEAD4_RESCORE", false),
             route_topk, route_min_k, route_mass, route_min_rel,
             prof_on: env_bool("FLASH_PROF", false),
+            kprof: env_bool("FLASH_KPROF", false),
+            kms: Default::default(),
+            pf: env_usize("FLASH_PF", 0xFFFF),
             prof_ms: std::cell::RefCell::new(HashMap::new()),
             prof_nexp: std::cell::Cell::new((0, 0)),
             cap: std::cell::RefCell::new(None),
@@ -605,9 +624,25 @@ impl NemoFlash {
     fn cskp(&self) -> u64 { if self.side.get() { self.skp2.ptr } else { self.skp.ptr } }
 
     fn l(&self, name: &str, g: (u32, u32), b: u32, a: &mut [*mut std::ffi::c_void]) -> R<()> {
-        unsafe { self.f[name].launch((g.0, g.1, 1), (b, 1, 1), 0, self.cs().s, a)?; }
+        self.kp(name, a.len(), || unsafe { Ok(self.f[name].launch((g.0, g.1, 1), (b, 1, 1), 0, self.cs().s, a)?) })
+    }
+
+    /// FLASH_KPROF=1: time every launch of this file's kernels on its own (prefill passes)
+    fn kp<F: FnOnce() -> R<()>>(&self, name: &str, _n: usize, f: F) -> R<()> {
+        if !self.kprof { return f(); }
+        self.s.sync()?;
+        let t0 = Instant::now(); f()?; self.s.sync()?;
+        let mut m = self.kms.borrow_mut(); let e = m.entry(name.to_string()).or_insert((0.0, 0));
+        e.0 += t0.elapsed().as_secs_f64() * 1e3; e.1 += 1;
         Ok(())
     }
+    /// a kernel of nemo_flash_pf.cu with its dynamic shared memory
+    fn lp(&self, name: &str, g: (u32, u32), b: u32, a: &mut [*mut std::ffi::c_void]) -> R<()> {
+        let sm = PF_KERNELS.iter().find(|k| k.0 == name).unwrap().1 as u32;
+        self.kp(name, a.len(), || unsafe { Ok(self.f[name].launch((g.0, g.1, 1), (b, 1, 1), sm, self.cs().s, a)?) })
+    }
+    /// is the prefill path `bit` in use for a pass of m rows?
+    fn on(&self, bit: usize, m: usize) -> bool { self.pf & bit != 0 && m > 31 }
 
     fn pm<F: FnOnce() -> R<()>>(&self, tag: &'static str, f: F) -> R<()> {
         if !self.prof_on { return f(); }
@@ -636,10 +671,17 @@ impl NemoFlash {
         Ok(())
     }
 
+    /// A small pageable upload may return before it reaches the device, and is not ordered with the launch streams.
+    fn uploaded(&self) -> R<()> { if self.pf & PF_SYNC != 0 { cuda::ctx_sync()?; } Ok(()) }
+
     fn cxh(&self) -> u64 { if self.side.get() { self.b.xh2.ptr } else { self.b.xh.ptr } }
 
     fn gemm_trunk(&self, w: TrunkW, x: u64, ldx: usize, y: u64, ldy: usize, bf: bool, n: usize, k: usize, m: usize) -> R<()> {
         match w {
+            TrunkW::Fp4(w4) if self.on(PF_EXACT, m) && bf && k % 128 == 0 && n % 8 == 0 => {
+                let (c, sc, g, ldx_, ldy_, n_, k_, m_) = (w4.c, w4.sc, w4.g, ldx as i32, ldy as i32, n as i32, k as i32, m as i32);
+                self.lp("fp_t4", (((m + 127) / 128) as u32, ((n + 127) / 128) as u32), 256, &mut args![c, sc, g, x, ldx_, y, ldy_, n_, k_, m_])
+            }
             TrunkW::Fp4(w4) => {
                 let ld = if bf { ldy | crate::tc::BF16_OUT } else { ldy };
                 self.tc.dense(crate::tc::FP4, w4.c, w4.sc, w4.g, x, ldx, y, ld, n, k, m, 4 * self.mmax, self.cskp(), self.cs())
@@ -651,12 +693,22 @@ impl NemoFlash {
                 self.l("nf_h16", ((k / 256) as u32, m as u32), 256, &mut args![x, xh, k_, m_])?;
                 let (ldx_, ldy_, n_) = (k as i32, ldy as i32, n as i32);
                 if m > 8 {
-                    self.l("nf_tc_lm3", (((m + 63) / 64) as u32, ((n + 63) / 64) as u32), 128, &mut args![c, sc, g, xh, ldx_, y, ldy_, n_, k_, m_])
+                    self.lm3_rows(m, |r0, mc| {
+                        let (xh, y, m_) = (xh + (r0 * k * 2) as u64, y + (r0 * ldy * 2) as u64, mc as i32);
+                        self.l("nf_tc_lm3", (((mc + 63) / 64) as u32, ((n + 63) / 64) as u32), 128, &mut args![c, sc, g, xh, ldx_, y, ldy_, n_, k_, m_])
+                    })
                 } else {
                     self.l("nf_gemm_lm3", (((n + 7) / 8) as u32, ((m + 7) / 8) as u32), 256, &mut args![c, sc, g, xh, ldx_, y, ldy_, n_, k_, m_])
                 }
             }
         }
+    }
+
+    /// the LM3 kernels walk all rows per weight tile: 1024 rows at a time keep the activations in L2
+    fn lm3_rows<G: Fn(usize, usize) -> R<()>>(&self, m: usize, f: G) -> R<()> {
+        let mut r0 = 0;
+        while r0 < m { let mc = 1024.min(m - r0); f(r0, mc)?; r0 += mc; }
+        Ok(())
     }
 
     fn gemm_trunk_pre_h16(&self, w: TrunkW, xh: u64, y: u64, ldy: usize, n: usize, k: usize, m: usize) -> R<()> {
@@ -673,7 +725,7 @@ impl NemoFlash {
         let ld = if bf { ldy | crate::tc::BF16_OUT } else { ldy };
         match w {
             GateW::Mx8 { c, sc } => {
-                self.tc.dense(crate::tc::MX8, c, sc, 1.0, x, ldx, y, ld, n, k, m, 4 * self.mmax, self.cskp(), self.cs())
+                self.kp("tc mx8", 0, || Ok(self.tc.dense(crate::tc::MX8, c, sc, 1.0, x, ldx, y, ld, n, k, m, 4 * self.mmax, self.cskp(), self.cs())?))
             }
             GateW::Bf16(ptr) => self.gemm_bf16(ptr, x, ldx, y, ldy, bf, n, k, m),
         }
@@ -686,6 +738,16 @@ impl NemoFlash {
         }
         let (ldx_, ldy_, n_, k_, m_) = (ldx as i32, if bf { -(ldy as i32) } else { ldy as i32 }, n as i32, k as i32, m as i32);
         self.l("nf_gemm_bf16", (((n + 7) / 8) as u32, ((m + 7) / 8) as u32), 256, &mut args![w, x, ldx_, y, ldy_, n_, k_, m_])
+    }
+
+    /// small bf16 projections (weights, outputs, y, ldy) of the same trunk rows x: one tiled launch in large passes
+    fn gemms_bf16(&self, mats: &[(u64, usize, u64, usize)], x: u64, m: usize) -> R<()> {
+        if self.on(PF_EXACT, m) {
+            let mm: Vec<_> = mats.iter().map(|&(w, n, y, ldy)| (w, 0u64, 1.0f32, n, y, ldy | crate::tc::BF16_OUT)).collect();
+            return self.kp("gx bf16", 0, || Ok(self.tc.gx.dense(0, &mm, x, 0, D, m, self.cs())?));
+        }
+        for &(w, n, y, ldy) in mats { self.gemm_bf16(w, x, D, y, ldy, true, n, D, m)?; }
+        Ok(())
     }
 
     fn norm(&self, x: u64, ldx: usize, n: usize, w: u64, y: u64, ldy: usize, m: usize) -> R<()> {
@@ -746,12 +808,11 @@ impl NemoFlash {
                     let (k_, m_) = (D as i32, m as i32);
                     self.l("nf_h16", ((D / 256) as u32, m as u32), 256, &mut args![x, xh, k_, m_])?;
                     if m > 8 {
-                        self.l(
-                            "nf_tc_lm3_gdp4",
-                            (((m + 63) / 64) as u32, (GDP_U / 64) as u32),
-                            128,
-                            &mut args![wqc, wqs, gq, wkc, wks, gk, wvc, wvs, gv, wgc, wgs, gg, xh, u, m_],
-                        )?;
+                        self.lm3_rows(m, |r0, mc| {
+                            let (xh, u, m_) = (xh + (r0 * D * 2) as u64, u + (r0 * GDP_U * 2) as u64, mc as i32);
+                            self.l("nf_tc_lm3_gdp4", (((mc + 63) / 64) as u32, (GDP_U / 64) as u32), 128,
+                                &mut args![wqc, wqs, gq, wkc, wks, gk, wvc, wvs, gv, wgc, wgs, gg, xh, u, m_])
+                        })?;
                     } else {
                         self.l(
                             "nf_gemm_lm3_gdp4",
@@ -768,8 +829,7 @@ impl NemoFlash {
                     self.gemm_trunk(g.wg, x, D, u + 28160 * 2, GDP_U, true, 2560, D, m)?;
                 }
             }
-            self.gemm_bf16(g.wdecay, x, D, b.ab.ptr, GDP_AB, true, 40, D, m)?;
-            self.gemm_bf16(g.wbeta, x, D, b.ab.ptr + 40 * 2, GDP_AB, true, 120, D, m)
+            self.gemms_bf16(&[(g.wdecay, 40, b.ab.ptr, GDP_AB), (g.wbeta, 120, b.ab.ptr + 40 * 2, GDP_AB)], x, m)
         })?;
 
         self.pm("gdp_conv_rec", || {
@@ -785,6 +845,11 @@ impl NemoFlash {
                 let snt = if snap { b.snapt.ptr + (gi * self.mmax * 8) as u64 } else { 0u64 };
                 self.l("nf_gdp_conv_fused", (110, ng as u32), 256, &mut args![u, ldu, gf, gc, tails, snt, cq, ck, cv, yc])?;
                 self.l("nf_gdp_rec", (GDP_H as u32, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])
+            } else if self.on(PF_REC, m) && !snap {
+                let (yb, ldab, m_, gl) = (b.yb.ptr, GDP_AB as i32, m as i32, b.glast.ptr);
+                self.lp("fp_rec", (2 * GDP_H as u32, ng as u32), 128, &mut args![u, ldu, ab, ldab, tails, cq, ck, cv, al, db, gf, gc, gs, yb])?;
+                self.lp("fp_rec_norm", (((GDP_H * m + 255) / 256) as u32, 1), 256, &mut args![yb, onw, nn, m_])?;
+                self.l("nf_gdp_tail", (110, ng as u32), 256, &mut args![u, ldu, rpos, tails, gl])
             } else {
                 self.l("nf_gdp_conv", (110, m as u32), 256, &mut args![u, ldu, rpos, tails, cq, ck, cv, yc])?;
                 self.l("nf_gdp_rec", (GDP_H as u32, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])?;
@@ -796,6 +861,22 @@ impl NemoFlash {
         self.pm("gdp_out", || self.gemm_trunk(g.wo, b.nn.ptr, GDP_G, b.mo.ptr, D, true, D, GDP_G, m))
     }
 
+    /// the cache writes of att_mix_ref alone (keys, values, indexer keys)
+    fn att_cache(&self, a: &Att, ai: usize, m: usize) -> R<()> {
+        let b = &self.b;
+        let (x, u) = (b.xmix.ptr, b.u.ptr);
+        self.gemms_bf16(&[(a.wk, 256, u + (ATT_Q * 2) as u64, GDP_U), (a.wv, 256, u + ((ATT_Q + 256) * 2) as u64, GDP_U)], x, m)?;
+        self.gemms_bf16(&[(a.iwk, 128, b.kw.ptr, DSA_KW)], x, m)?;
+        let (kw, ldkw, n128, knw, knb, ikn) = (b.kw.ptr, DSA_KW as i32, 128i32, a.knw, a.knb, b.ikn.ptr);
+        self.l("nf_layernorm", (m as u32, 1), 128, &mut args![kw, ldkw, n128, knw, knb, ikn, n128])?;
+        let off = (ai * self.mmax * 8) as u64;
+        let (ldu, ok, ov, w256, zero, w128) = (GDP_U as i32, ATT_Q as i32, (ATT_Q + 256) as i32, 256i32, 0i32, 128i32);
+        let (kd, vd, ikd) = (b.kdst.ptr + off, b.vdst.ptr + off, b.ikdst.ptr + off);
+        self.l("nf_put", (m as u32, 1), 128, &mut args![u, ldu, ok, w256, kd])?;
+        self.l("nf_put", (m as u32, 1), 128, &mut args![u, ldu, ov, w256, vd])?;
+        self.l("nf_put", (m as u32, 1), 128, &mut args![ikn, n128, zero, w128, ikd])
+    }
+
     fn att_mix_ref(&self, cap_mi: Option<usize>, a: &Att, ai: usize, m: usize, any_sparse: bool) -> R<()> {
         let b = &self.b;
         let (x, u) = (b.xmix.ptr, b.u.ptr);
@@ -803,14 +884,12 @@ impl NemoFlash {
             if self.cap.borrow().is_some() { self.cap_record(&format!("l{mi}.att_wq"), x, D, m)?; }
         }
         self.gemm_trunk(a.wq, x, D, u, GDP_U, true, ATT_Q, D, m)?;
-        self.gemm_bf16(a.wk, x, D, u + (ATT_Q * 2) as u64, GDP_U, true, 256, D, m)?;
-        self.gemm_bf16(a.wv, x, D, u + ((ATT_Q + 256) * 2) as u64, GDP_U, true, 256, D, m)?;
+        self.gemms_bf16(&[(a.wk, 256, u + (ATT_Q * 2) as u64, GDP_U), (a.wv, 256, u + ((ATT_Q + 256) * 2) as u64, GDP_U)], x, m)?;
 
         let (ld, n_, qin, qnw, qnb) = (D as i32, D as i32, b.qin.ptr, a.qnw, a.qnb);
         self.l("nf_layernorm", (m as u32, 1), 256, &mut args![x, ld, n_, qnw, qnb, qin, ld])?;
         self.gemm_gate(a.wqb, qin, D, b.iq.ptr, DSA_Q, true, DSA_Q, D, m)?;
-        self.gemm_bf16(a.iwk, x, D, b.kw.ptr, DSA_KW, true, 128, D, m)?;
-        self.gemm_bf16(a.iwp, x, D, b.kw.ptr + 128 * 2, DSA_KW, true, 8, D, m)?;
+        self.gemms_bf16(&[(a.iwk, 128, b.kw.ptr, DSA_KW), (a.iwp, 8, b.kw.ptr + 128 * 2, DSA_KW)], x, m)?;
         let (kw, ldkw, n128, knw, knb, ikn) = (b.kw.ptr, DSA_KW as i32, 128i32, a.knw, a.knb, b.ikn.ptr);
         self.l("nf_layernorm", (m as u32, 1), 128, &mut args![kw, ldkw, n128, knw, knb, ikn, n128])?;
 
@@ -823,7 +902,21 @@ impl NemoFlash {
 
         let (kc, vc, ikc, nk, ao) = (b.kc.ptr + off, b.vc.ptr + off, b.ikc.ptr + off, b.nk.ptr, b.ao.ptr);
         let sel = if any_sparse { b.sel.ptr } else { 0u64 };
-        if any_sparse {
+        let one = if self.on(PF_ATT, m) { self.one.get() } else { None };
+        if let (Some((slot, p0)), true) = (one, any_sparse) {
+            let npad = (p0 + m + 127) / 128 * 128;
+            let ikb = self.slots[slot].ik.ptr + (ai * self.cpos * 256) as u64;
+            let per = (b.score.bytes / (4 * npad) / 16 * 16).max(16);
+            let mut r0 = 0;
+            while r0 < m {
+                let mc = per.min(m - r0);
+                let (iq, kwp, nk_, sc, selp, ld_, m_) = (b.iq.ptr + (r0 * DSA_Q * 2) as u64, b.kw.ptr + (r0 * DSA_KW * 2) as u64, nk + (r0 * 4) as u64,
+                    b.score.ptr, b.sel.ptr + (r0 * TOPK * 4) as u64, npad as i32, mc as i32);
+                self.lp("fp_score", ((npad / 128) as u32, ((mc + 15) / 16) as u32), 256, &mut args![iq, ikb, kwp, sc, ld_, m_])?;
+                self.lp("fp_topk", (mc as u32, 1), 1024, &mut args![sc, ld_, nk_, selp])?;
+                r0 += mc;
+            }
+        } else if any_sparse {
             let cap = self.maxpos;
             let rows_per = (b.score.bytes / (cap * 4)).max(1);
             let mut r0 = 0;
@@ -843,7 +936,10 @@ impl NemoFlash {
                 r0 += mc;
             }
         }
-        if m >= 16 {
+        if let Some((slot, _)) = one {
+            let (kb, vb) = (self.slots[slot].k.ptr + (ai * self.cpos * 512) as u64, self.slots[slot].v.ptr + (ai * self.cpos * 512) as u64);
+            self.lp("fp_attn", (m as u32, 2), 512, &mut args![u, ldu, kb, vb, nk, sel, ao])?;
+        } else if m >= 16 {
             self.l("nf_attn_mqa", (2, m as u32), 256, &mut args![u, ldu, kc, vc, nk, sel, ao])?;
         } else {
             self.l("nf_attn", (32, m as u32), 256, &mut args![u, ldu, kc, vc, nk, sel, ao])?;
@@ -860,6 +956,7 @@ impl NemoFlash {
         if let Some(mi) = cap_mi {
             if self.cap.borrow().is_some() { self.cap_record(&format!("l{mi}.moe_down"), x, D, m)?; }
         }
+        let pf_moe = self.on(PF_MOE, m) && mo.h % 128 == 0;
         self.pm("moe_route_down", || {
             match (mo.gate, mo.down) {
                 (GateW::Mx8 { c: gc, sc: gs }, TrunkW::Fp4(dn)) if m <= 31 => {
@@ -884,6 +981,11 @@ impl NemoFlash {
             let (rl, bias, ids, wts) = (b.rl.ptr, mo.bias, b.ids.ptr, b.wts.ptr);
             let (tk, mk, mc, mr) = (self.route_topk, self.route_min_k, self.route_mass, self.route_min_rel);
             self.l("nf_route_logit", (m as u32, 1), 512, &mut args![rl, bias, ids, wts, tk, mk, mc, mr])?;
+            if pf_moe {
+                let est = b.est.ptr;
+                self.lp("fp_tiles", (1, 1), 1024, &mut args![ids, p, est, entp, nx])?;
+                return self.lp("fp_fill", (512, 1), 256, &mut args![ids, p, est, prsp]);
+            }
             self.l("nf_group", (1, 1), 512, &mut args![ids, p, entp, prsp, nx])
         })?;
         if self.prof_on {
@@ -893,13 +995,22 @@ impl NemoFlash {
             self.prof_nexp.set((l + 1, e + ne[0] as u64));
         }
 
+        let tiles = (512 + m * 10 / 64) as u32;
+        if pf_moe && self.kprof && env_bool("FLASH_STAT", false) {
+            self.s.sync()?;
+            let es: Vec<i32> = b.est.download(513)?; let nt: Vec<i32> = b.nexp.download(1)?;
+            let used = (0..512).filter(|&i| es[i + 1] > es[i]).count(); let mx = (0..512).map(|i| es[i + 1] - es[i]).max().unwrap();
+            eprintln!("STAT h {} pairs {} tiles {} used {} max {}", mo.h, es[512], nt[0], used, mx);
+        }
         let max_ne = ((m as i32 * self.route_topk).min(512).max(1)) as u32;
         let (tab, ea, eo) = (mo.tab.ptr, b.ea.ptr, b.eo.ptr);
         let (z, zh, kl, mr) = (b.z.ptr, b.zh.ptr, MOE_L as i32, m as i32);
         let kh = mo.h as i32;
         self.pm("moe_w1_fp2", || {
             self.l("nf_h16", ((MOE_L / 256) as u32, m as u32), 256, &mut args![z, zh, kl, mr])?;
-            if m > 8 {
+            if pf_moe {
+                self.lp("fp_e1", ((mo.h / 128) as u32, tiles), 256, &mut args![tab, entp, nx, prsp, zh, ea, kh])
+            } else if m > 8 {
                 self.l("nf_tc_exp1_fp2", ((mo.h / 128) as u32, max_ne), 256, &mut args![tab, entp, prsp, nx, zh, ea, kh])
             } else {
                 self.l("nf_exp1_fp2", ((mo.h / 16) as u32, max_ne), 256, &mut args![tab, entp, prsp, nx, zh, ea, kh])
@@ -907,7 +1018,9 @@ impl NemoFlash {
         })?;
         self.pm("moe_w2_fp2", || {
             // H_16 is fused into both nf_tc_exp1_fp2 (m > 8) and nf_exp1_fp2 (m <= 8)!
-            if m > 8 {
+            if pf_moe {
+                self.lp("fp_e2", ((MOE_L / 128) as u32, tiles), 256, &mut args![tab, entp, nx, prsp, ea, eo, kh])
+            } else if m > 8 {
                 self.l("nf_tc_exp2_fp2", ((MOE_L / 128) as u32, max_ne), 256, &mut args![tab, entp, prsp, nx, ea, eo, kh])
             } else {
                 self.l("nf_exp2_fp2", ((MOE_L / 16) as u32, max_ne), 256, &mut args![tab, entp, prsp, nx, ea, eo, kh])
@@ -1076,6 +1189,9 @@ impl NemoFlash {
         self.b.kc.upload(&kc)?;
         self.b.vc.upload(&vc)?;
         self.b.ikc.upload(&ikc)?;
+        self.uploaded()?;
+        self.one.set(if ng == 1 { Some((rows[0].slot, rows[0].pos)) } else { None });
+        self.tc.gx.no_a4.set(self.pf & PF_EXACT != 0);
 
         if self.graphs_on && !self.prof_on && m <= 8 {
             let key = (m, ng, any_sparse, snap);
@@ -1112,7 +1228,10 @@ impl NemoFlash {
     }
 
     /// Run built-in 1-layer MoE MTP block on `rows`, reading hidden states from `hfin` (`from_mtp=false`) or `hm` (`from_mtp=true`).
-    pub fn mtp_step(&mut self, rows: &[Row], from_mtp: bool, src: &[usize]) -> R<()> {
+    pub fn mtp_step(&mut self, rows: &[Row], from_mtp: bool, src: &[usize]) -> R<()> { self.mtp_rows(rows, from_mtp, src, false) }
+    /// mtp_step over prompt rows: only the MTP attention caches are needed, not its hidden states (hm)
+    pub fn mtp_cache(&mut self, rows: &[Row], src: &[usize]) -> R<()> { self.mtp_rows(rows, false, src, true) }
+    fn mtp_rows(&mut self, rows: &[Row], from_mtp: bool, src: &[usize], cache_only: bool) -> R<()> {
         let m = rows.len();
         if self.mtp.is_none() || m == 0 { return Ok(()); }
         let ai = N_ATT_CORE; // layer 12
@@ -1121,6 +1240,7 @@ impl NemoFlash {
         let any_sparse = rows.iter().any(|r| r.pos + 1 > TOPK);
         self.stage_embeddings(&toks)?;
         self.b.nk.upload(&nk)?;
+        self.uploaded()?;
 
         let mut cp = vec![vec![0u64; m]; 6];
         for (i, r) in rows.iter().enumerate() {
@@ -1146,14 +1266,15 @@ impl NemoFlash {
             let key = (m, any_sparse);
             if !self.mtp_graphs.borrow().contains_key(&key) {
                 self.s.begin_capture()?;
-                let res = self.mtp_pass(m, any_sparse);
+                let res = self.mtp_pass(m, any_sparse, false);
                 let g = self.s.end_capture()?;
                 res?;
                 self.mtp_graphs.borrow_mut().insert(key, g);
             }
             self.s.launch_graph(&self.mtp_graphs.borrow()[&key])?;
         } else {
-            self.mtp_pass(m, any_sparse)?;
+            self.one.set(if rows.iter().all(|r| r.slot == rows[0].slot) { Some((rows[0].slot, rows[0].pos)) } else { None });
+            self.mtp_pass(m, any_sparse, cache_only && self.on(PF_MTP, m))?;
         }
         self.s.sync()?;
         Ok(())
@@ -1249,7 +1370,7 @@ impl NemoFlash {
                 if end - pos >= 2 {
                     let mr: Vec<Row> = (pos..end - 1).map(|p| Row { slot, tok: prompt[p + 1], pos: p }).collect();
                     let ms: Vec<usize> = (0..mr.len()).collect();
-                    self.mtp_step(&mr, false, &ms)?;
+                    self.mtp_cache(&mr, &ms)?;
                 }
                 if end < plen {
                     cuda::copy_d2d(self.b.last_h.ptr, self.b.hfin.ptr + (last_idx * D * 2) as u64, D * 2, &self.s)?;
@@ -1285,7 +1406,7 @@ impl NemoFlash {
                 if end - pos >= 2 {
                     let mr: Vec<Row> = (pos..end - 1).map(|p| Row { slot, tok: prompt[p + 1], pos: p }).collect();
                     let ms: Vec<usize> = (0..mr.len()).collect();
-                    self.mtp_step(&mr, false, &ms)?;
+                    self.mtp_cache(&mr, &ms)?;
                 }
                 // Save last row hidden state in case there's another prefill chunk
                 if end < plen {
@@ -1302,6 +1423,7 @@ impl NemoFlash {
         let ai = N_ATT_CORE;
         self.stage_embeddings(&[tok])?;
         self.b.nk.upload(&[pos as i32 + 1])?;
+        self.uploaded()?;
         let sl = &self.slots[slot];
         let kb = sl.k.ptr + (ai * self.cpos * 512) as u64;
         let vb = sl.v.ptr + (ai * self.cpos * 512) as u64;
@@ -1312,12 +1434,12 @@ impl NemoFlash {
             unsafe { cuda::htod_async(*dst + loff, &ptrs[k] as *const u64 as *const u8, 8, &self.s)?; }
         }
         cuda::copy_d2d(self.b.hs.ptr, self.b.last_h.ptr, D * 2, &self.s)?;
-        self.mtp_pass(1, pos + 1 > TOPK)?;
+        self.mtp_pass(1, pos + 1 > TOPK, self.pf & PF_MTP != 0)?;
         self.s.sync()?;
         Ok(())
     }
 
-    fn mtp_pass(&self, m: usize, any_sparse: bool) -> R<()> {
+    fn mtp_pass(&self, m: usize, any_sparse: bool, cache_only: bool) -> R<()> {
         let (b, mt) = (&self.b, self.mtp.as_ref().unwrap());
         let (ef, es, r0_emb, ld, n_) = (b.emb_fp8_st.ptr, b.emb_sc_st.ptr, b.r.ptr, D as i32, D as i32);
         // Decode staged FP8 embeddings into b.r (stride D)
@@ -1328,6 +1450,7 @@ impl NemoFlash {
         self.l("nf_cat", (m as u32, 1), 256, &mut args![t1, ld, n_, t2, ld, n_, mc])?;
         self.gemm_trunk(mt.lin, mc, 2 * D, b.r0.ptr, D, true, D, 2 * D, m)?;
         self.norm(b.r0.ptr, D, D, mt.att_norm, b.xmix.ptr, D, m)?;
+        if cache_only { return self.att_cache(&mt.att, N_ATT_CORE, m); }
         self.att_mix_ref(None, &mt.att, N_ATT_CORE, m, any_sparse)?;
         let (mo, r0, r1) = (b.mo.ptr, b.r0.ptr, b.r1.ptr);
         self.l("nf_add", (m as u32, 1), 256, &mut args![mo, ld, r0, ld, r1, ld, n_])?;
@@ -2111,5 +2234,77 @@ pub fn cli_capture(dir: &str, seqs_path: &str, out_dir: &str, max_seqs: usize, s
     }
     std::fs::write(format!("{out_dir}/meta.txt"), meta)?;
     eprintln!("flash-capture: DONE {tot} tokens -> {out_dir}/meta.txt ({} matrices) in {:.1}s", cap.aliases.len(), t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// flash-pfcheck <weights dir> <ids file> <settings> [tokens]: teacher-forced loss of the same text through several settings in one load, each
+/// compared token by token with the first. settings = comma list of <FLASH_PF bits>:<rows per pass>
+pub fn cli_pfcheck(dir: &str, ids_path: &str, sets: &str, ntok: usize) -> R<()> {
+    let ids: Vec<u32> = std::fs::read_to_string(ids_path)?.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).take(ntok).collect();
+    let sets: Vec<(usize, usize)> = sets.split(',').map(|x| { let (a, b) = x.split_once(':').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) }).collect();
+    let mut m = NemoFlash::load(dir, 1, (ids.len() + 64).max(4096), sets.iter().map(|x| x.1).max().unwrap().max(8))?;
+    let mut base: Option<(Vec<f64>, Vec<u32>, u64)> = None;
+    for (pf, chunk) in sets {
+        m.pf = pf; m.reset(0)?;
+        let (mut nll, mut top, mut hash, mut t_fwd, mut pos) = (vec![], vec![], 0xcbf29ce484222325u64, 0.0, 0);
+        while pos < ids.len() {
+            let c = (ids.len() - pos).min(chunk);
+            let rows: Vec<Row> = (0..c).map(|k| Row { slot: 0, tok: ids[pos + k], pos: pos + k }).collect();
+            let t0 = Instant::now(); m.forward(&rows)?; t_fwd += t0.elapsed().as_secs_f64();
+            let raw: Vec<u16> = m.b.hfin.download(c * D)?;
+            for x in &raw { hash = (hash ^ *x as u64).wrapping_mul(0x100000001b3); }
+            let mut r0 = 0;
+            while r0 < c {
+                let w = (c - r0).min(SNAP + 1);
+                let lg = m.logits_batch(r0, w)?;
+                let res: Vec<Option<(f64, u32)>> = std::thread::scope(|sc| {
+                    let hs: Vec<_> = (0..w).map(|k| { let (l, q, ids) = (&lg[k * VOCAB..(k + 1) * VOCAB], pos + r0 + k, &ids); sc.spawn(move || {
+                        if q + 1 >= ids.len() { return None; }
+                        let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+                        for (i, &x) in l.iter().enumerate() { if x > bv { bv = x; bi = i; } }
+                        let lse = bv as f64 + l.iter().map(|&x| ((x - bv) as f64).exp()).sum::<f64>().ln();
+                        Some((lse - l[ids[q + 1] as usize] as f64, bi as u32))
+                    }) }).collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                for x in res.into_iter().flatten() { nll.push(x.0); top.push(x.1); }
+                r0 += w;
+            }
+            pos += c;
+        }
+        let cnt = nll.len() as f64;
+        let hit = top.iter().zip(&ids[1..]).filter(|(a, b)| a == b).count() as f64 / cnt;
+        print!("pf {pf:3} rows {chunk:4}: loss {:.5}  top-1 {:.2}%  states {hash:016x}  {:.0} tok/s", nll.iter().sum::<f64>() / cnt, 100.0 * hit, ids.len() as f64 / t_fwd);
+        if let Some((b, t, h)) = &base {
+            let d: Vec<f64> = nll.iter().zip(b).map(|(x, y)| x - y).collect();
+            let md = d.iter().sum::<f64>() / cnt; let sd = (d.iter().map(|x| (x - md) * (x - md)).sum::<f64>() / cnt).sqrt();
+            print!("  | vs first {:+.5} +- {:.5}, same top-1 {:.2}%{}", md, sd / cnt.sqrt(), 100.0 * top.iter().zip(t).filter(|(a, b)| a == b).count() as f64 / cnt, if *h == hash { ", BIT-IDENTICAL" } else { "" });
+        } else { base = Some((nll, top, hash)); }
+        println!();
+    }
+    Ok(())
+}
+
+/// flash-pfbench <weights dir> <ids file> <rows per pass> <prompt lengths>: timed prompts as the server reads them (backbone + MTP cache)
+pub fn cli_pfbench(dir: &str, ids_path: &str, chunk: usize, lens: &[usize]) -> R<()> {
+    let ids: Vec<u32> = std::fs::read_to_string(ids_path)?.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
+    let mut m = NemoFlash::load(dir, 1, env_usize("FLASH_MAXPOS", lens.iter().max().unwrap() + 64), chunk)?;
+    let warm: Vec<u32> = ids[..chunk.min(ids.len())].to_vec();
+    m.reset(0)?; m.prefill_with_mtp(0, &warm)?;
+    for &n in lens {
+        m.reset(0)?; m.prof_ms.borrow_mut().clear(); m.kms.borrow_mut().clear();
+        let t0 = Instant::now(); m.prefill_with_mtp(0, &ids[..n])?; let dt = t0.elapsed().as_secs_f64();
+        println!("prompt {n:6} tokens, {chunk} rows per pass: {:.1} ms = {:.0} tok/s", dt * 1e3, n as f64 / dt);
+        if m.kprof {
+            let mut v: Vec<_> = m.kms.borrow().iter().map(|(k, x)| (k.clone(), x.0, x.1)).collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (k, x, c) in v.iter().take(24) { println!("    {k:18} {x:9.1} ms  x{c}"); }
+        }
+        if m.prof_on {
+            let mut v: Vec<_> = m.prof_ms.borrow().iter().map(|(k, x)| (*k, *x)).collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (k, x) in v { println!("    {k:16} {x:9.1} ms"); }
+        }
+    }
     Ok(())
 }

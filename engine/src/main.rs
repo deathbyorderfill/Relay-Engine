@@ -329,6 +329,8 @@ fn main() {
         "flash-bench" => flash::cli_bench(&a[2], a.get(3).and_then(|x| x.parse().ok()).unwrap_or(64)),
         "flash-route-probe" => flash::cli_route_probe(&a[2]),
         "flash-spec-bench" => flash::cli_spec_bench(&a[2]),
+        "flash-pfcheck" => flash::cli_pfcheck(&a[2], &a[3], &a[4], a.get(5).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX)),
+        "flash-pfbench" => flash::cli_pfbench(&a[2], &a[3], a[4].parse().expect("rows per pass"), &a[5].split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()),
         "flash-score" => flash::cli_score(&a[2], &a[3]),
         "flash-capture" => flash::cli_capture(
             &a[2], &a[3], &a[4],
