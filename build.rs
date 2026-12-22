@@ -1,6 +1,8 @@
 // Compiles kernels/*.cu in parallel to cubins for Blackwell (auto-detects sm_120a on RTX 5090 / sm_121a on DGX Spark GB10).
 use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
+const CU_FLAGS: [&str; 4] = ["-cubin", "-O3", "-std=c++17", "-lineinfo"];
+
 fn detect_arch() -> String {
     if let Ok(a) = env::var("FERRITE_ARCH") {
         if !a.is_empty() { return a; }
@@ -57,6 +59,13 @@ fn main() {
     }
     files.sort();
     let incs: Vec<String> = dirs.iter().map(|d| format!("-I{}", d.display())).collect();
+    // A cubin is reused while its source, every shared header, the include paths, the target and the compiler stay the same.
+    let fnv = |h: u64, b: &[u8]| b.iter().fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
+    let mut base = fnv(0xcbf29ce484222325, format!("{arch}|{nvcc}|{incs:?}|{CU_FLAGS:?}").as_bytes());
+    base = fnv(base, &Command::new(&nvcc).arg("--version").output().map(|o| o.stdout).unwrap_or_default());
+    let mut heads: Vec<PathBuf> = dirs.iter().flat_map(|d| fs::read_dir(d).unwrap()).map(|e| e.unwrap().path()).filter(|p| p.is_file() && p.extension().map_or(true, |x| x != "cu")).collect();
+    heads.sort();
+    for h in &heads { base = fnv(fnv(base, h.to_string_lossy().as_bytes()), &fs::read(h).unwrap()); }
     let mut names = vec![];
     std::thread::scope(|s| {
         let mut hs = vec![];
@@ -66,15 +75,21 @@ fn main() {
             let nvcc_ = nvcc.clone();
             let arch_ = arch.clone();
             let incs_ = incs.clone();
+            let src = fs::read(p).unwrap();
+            let mut key = fnv(base, &src);
+            if String::from_utf8_lossy(&src).lines().any(|l| l.trim_start().starts_with("#include") && l.contains(".cu\"")) { for f in &files { key = fnv(key, &fs::read(f).unwrap()); } }
+            let (kf, key) = (out.join(format!("{stem}.key")), format!("{key:016x}"));
             names.push(stem);
+            if cubin.exists() && fs::read_to_string(&kf).map_or(false, |k| k == key) { continue; }
             hs.push(s.spawn(move || {
                 let st = Command::new(&nvcc_)
-                    .args(["-cubin", "-O3", "-std=c++17", "-lineinfo"])
+                    .args(CU_FLAGS)
                     .arg(format!("-arch={arch_}"))
                     .args(&incs_)
                     .arg("-o").arg(&cubin).arg(p)
                     .status().expect("nvcc not runnable");
                 assert!(st.success(), "nvcc failed on {}", p.display());
+                fs::write(&kf, key).unwrap();
             }));
         }
         for h in hs { h.join().unwrap(); }

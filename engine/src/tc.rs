@@ -112,6 +112,8 @@ pub struct Tc {
     warp_t_maxm: usize,
     pub warp_sub: usize,
     pub cls: std::cell::Cell<u8>,
+    /// most rows the coalesced small-M kernels take (default: no limit)
+    pub coal_max: std::cell::Cell<usize>,
     warp_moe_maxm: usize,
     /// FERRITE_MOE_CHUNK: tokens per routed-expert entry on the SF4D prefill kernels (0 = chunk_m, i.e. 128)
     pub moe_chunk_ovr: usize,
@@ -158,6 +160,8 @@ pub struct Gx {
     _m: Module,
     f: HashMap<String, Func>,
     pub mask: usize,
+    /// set by a model around stages that must keep BF16 activations (W4A16): turns the GX_A4 shortcut off, default false
+    pub no_a4: std::cell::Cell<bool>,
     pub min_m: usize,
     /// experts: (token groups, 8-token tiles per warp); dense: (row groups, token groups, tiles per warp)
     pub moe_geo: (usize, usize),
@@ -227,6 +231,7 @@ impl Gx {
         Ok(Gx {
             _m: m, f,
             mask: env_usize("FERRITE_GX", 22),
+            no_a4: std::cell::Cell::new(false),
             min_m: env_usize("FERRITE_GX_MIN", 192),
             moe_geo: (env_usize("FERRITE_GX_MOE_T", 2), env_usize("FERRITE_GX_MOE_CT", 8)),
             d_geo: (env_usize("FERRITE_GX_DR", 4), env_usize("FERRITE_GX_DT", 2), env_usize("FERRITE_GX_DCT", 8), env_usize("FERRITE_GX_DW", 2)),
@@ -250,7 +255,7 @@ impl Gx {
             tlog: std::cell::RefCell::new(Vec::new()),
         })
     }
-    pub fn on(&self, bit: usize, m: usize) -> bool { self.mask & bit != 0 && m >= self.min_m }
+    pub fn on(&self, bit: usize, m: usize) -> bool { self.mask & bit != 0 && m >= self.min_m && !(bit == GX_A4 && self.no_a4.get()) }
     /// pf-dense: the stage-blocked bulk-copy GEMM handles these MXFP8 matrices (K multiple of 128, every N a multiple of the tile)
     pub fn gx3_ok(&self, mats: &[(u64, u64, f32, usize, u64, usize)], k: usize) -> bool {
         let v = self.gx3.get();
@@ -784,6 +789,7 @@ impl Tc {
             warp_t_maxm: env_usize("FERRITE_WARP_T_MAXM", if rowinv() { 0 } else { env_usize("FERRITE_WARP_MAXM", 6) }).min(32),
             warp_sub: env_usize("FERRITE_WARP_SUB", if rowinv() { 8 } else { 32 }).clamp(1, 32),
             cls: std::cell::Cell::new(0),
+            coal_max: std::cell::Cell::new(usize::MAX),
             warp_moe_maxm: env_usize("FERRITE_WARP_MOE_MAXM", if rowinv() { tiled_from() - 1 } else { 16 }),
             moe_chunk_ovr: { let c = env_usize("FERRITE_MOE_CHUNK", 0); if c == 0 { 0 } else { c.max(16) } },
             pmoe_pf: env_bool("FERRITE_PMOE_PF", false),
@@ -905,7 +911,7 @@ impl Tc {
         }
         let ct = ct_of(m);
         let coal_bk = match fmt { Q2G32 => 512, FP4 => 256, MX8 => 128, _ => 64 };
-        let use_coal = self.coal_dense && !tiled && !use_mx8 && ct <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8 || fmt == Q2G32) && (k / ks) % coal_bk == 0;
+        let use_coal = self.coal_dense && m <= self.coal_max.get() && !tiled && !use_mx8 && ct <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8 || fmt == Q2G32) && (k / ks) % coal_bk == 0;
         let (f, sm, swap_xy) = if tiled && use_mx8 && self.tpipe > 0 {
             let st = mx8_pt_stages(r, self.tpipe);
             (&self.f[&format!("tc_mxf8_ptiled_r{r}_s{st}")], (st * mx8_pt_stage(r)).max(32768), true)
@@ -1011,7 +1017,7 @@ impl Tc {
             return self.gx.dense(1, mats, xq, xs, k, m, s);
         }
         let coal_bk = match fmt { FP4 => 256, MX8 => 128, _ => 64 };
-        let mut all_coal = self.coal_dense && !tiled && !use_mx8 && ct_of(m) <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8);
+        let mut all_coal = self.coal_dense && m <= self.coal_max.get() && !tiled && !use_mx8 && ct_of(m) <= 4 && (fmt == BF16 || fmt == FP4 || fmt == MX8);
         for (i, &(w, ws, ws2, n, y, ldy)) in mats.iter().enumerate() {
             let (r, ks) = self.plan_m(fmt, n, k, m, cap_m, tiled);
             if i == 0 { r0 = r; } else if r != r0 { return Err("multi: matrices need the same R".into()); }
@@ -1163,7 +1169,7 @@ impl Tc {
         let mut a = MA { m: [MM::default(); 6], nmat: mats.len() as i32, pad: 0 };
         let (mut b0, mut off) = (0usize, 0u64);
         let mut red = vec![];
-        let mut all_coal = self.coal_dense && ct_of(m) <= 4;
+        let mut all_coal = self.coal_dense && m <= self.coal_max.get() && ct_of(m) <= 4;
         for (i, &(fmt, w, ws, ws2, n, y, ldy)) in mats.iter().enumerate() {
             let (_, ks) = self.plan_m(fmt, n, k, m, cap_m, false);
             let coal_bk = match fmt { FP4 => 256, MX8 => 128, _ => 64 };

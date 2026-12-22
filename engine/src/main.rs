@@ -11,6 +11,11 @@ mod json;
 #[path = "../../models/nemochonk-nano-95b/src/nemo.rs"] mod nemo;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_vision.rs"] mod nemo_vision;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_engine.rs"] mod nemo_engine;
+#[path = "../../models/muse-glimmer-30b/src/glimmer.rs"] mod glimmer;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_draft.rs"] mod glimmer_draft;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_engine.rs"] mod glimmer_engine;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_chat.rs"] mod glimmer_chat;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_serve.rs"] mod glimmer_serve;
 #[path = "../../models/nemochonk-flash-422b/src/flash.rs"] mod flash;
 #[path = "../../models/nemochonk-flash-422b/src/flash_engine.rs"] mod flash_engine;
 mod safetensors;
@@ -267,6 +272,14 @@ fn flash_serve(dir: &str, addr: &str) -> Result<(), Box<dyn std::error::Error>> 
     mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-flash-422b-nvfp2")
 }
 
+/// `glimmer-serve <model dir> [addr] [drafter dir | -]`
+fn glimmer_serve(dir: &str, addr: &str, draft: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another server running?"))?);
+    let d = draft.map(|s| s.to_string()).unwrap_or(format!("{}-assistant", dir.trim_end_matches('/')));
+    let engine = glimmer_engine::GlimmerEngine::start(dir, (d != "-").then_some(d))?;
+    glimmer_serve::serve(addr, dir, std::sync::Arc::new(engine), "muse-glimmer-1.5-30b")
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 { usage(); }
@@ -319,6 +332,14 @@ fn main() {
             a.get(5).and_then(|x| x.parse().ok()).unwrap_or(16),
             a.get(6).and_then(|x| x.parse().ok()).unwrap_or(1024),
         ),
+        "glimmer-bench" => glimmer_engine::cli_bench(&a[2], &a[3], &a[4], a.get(5).and_then(|x| x.parse().ok()).unwrap_or(256)),
+        "glimmer-tree" => glimmer_engine::cli_tree(&a[2], &a[3], &a[4], a.get(5).and_then(|x| x.parse().ok()).unwrap_or(256)),
+        "glimmer-score" => glimmer_engine::cli_score(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(2048)),
+        "glimmer-pass" => glimmer::cli_pass(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(512)),
+        "glimmer-gemm" => glimmer::cli_gemm(&a[2], &a[3]),
+        "glimmer-serve" => glimmer_serve(&a[2], a.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:30000"), a.get(4).map(|s| s.as_str())),
+        "glimmer-text" => glimmer_chat::cli_text(&a[2]),
+        "glimmer-ref" => glimmer::cli_ref(&a[2], &a[3]),
         "flash-gen" => flash::cli_gen(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(128)),
         "test-tools" => tools::selftest(),
         "test-tc" => tc::test(&arg_view),

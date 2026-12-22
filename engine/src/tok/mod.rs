@@ -10,10 +10,10 @@ use unicode_tables::*;
 pub(crate) fn in_ranges(r: &[(u32, u32)], c: u32) -> bool {
     match r.binary_search_by(|&(a, b)| if c < a { std::cmp::Ordering::Greater } else if c > b { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }) { Ok(_) => true, Err(_) => false }
 }
-#[inline] fn is_l(c: char) -> bool { if c.is_ascii() { c.is_ascii_alphabetic() } else { in_ranges(CAT_L, c as u32) } }
-#[inline] fn is_m(c: char) -> bool { !c.is_ascii() && in_ranges(CAT_M, c as u32) }
-#[inline] fn is_n(c: char) -> bool { if c.is_ascii() { c.is_ascii_digit() } else { in_ranges(CAT_N, c as u32) } }
-#[inline] fn is_ws(c: char) -> bool { c.is_whitespace() }
+#[inline] pub(crate) fn is_l(c: char) -> bool { if c.is_ascii() { c.is_ascii_alphabetic() } else { in_ranges(CAT_L, c as u32) } }
+#[inline] pub(crate) fn is_m(c: char) -> bool { !c.is_ascii() && in_ranges(CAT_M, c as u32) }
+#[inline] pub(crate) fn is_n(c: char) -> bool { if c.is_ascii() { c.is_ascii_digit() } else { in_ranges(CAT_N, c as u32) } }
+#[inline] pub(crate) fn is_ws(c: char) -> bool { c.is_whitespace() }
 #[inline] fn is_lm(c: char) -> bool { is_l(c) || is_m(c) }
 
 // ---------------- NFC ----------------
@@ -146,6 +146,10 @@ pub struct Tokenizer {
     added: Vec<(String, u32)>,                 // sorted by length desc for longest match
     pub special_ids: Vec<u32>,
     cache: Mutex<HashMap<String, Vec<u32>>>,
+    /// pre-tokenizer (default: the Qwen matcher), NFC before it, and whether a piece that is a token by itself skips the merges
+    pub split: fn(&str) -> Vec<String>,
+    pub norm: bool,
+    pub whole: bool,
 }
 
 impl Tokenizer {
@@ -215,6 +219,7 @@ impl Tokenizer {
             added,
             special_ids,
             cache: Mutex::new(HashMap::new()),
+            split: pretokenize, norm: true, whole: false,
         })
     }
 
@@ -255,7 +260,7 @@ impl Tokenizer {
             let im = *vocab.get(&format!("{a}{b}")).ok_or("merge result not in vocab")?;
             merges.entry((ia, ib)).or_insert((rank as u32, im));
         }
-        Ok(Tokenizer { vocab, id_to_bytes, merges, ranks: HashMap::new(), tiktoken_mode: false, byte_id, added, special_ids, cache: Mutex::new(HashMap::new()) })
+        Ok(Tokenizer { vocab, id_to_bytes, merges, ranks: HashMap::new(), tiktoken_mode: false, byte_id, added, special_ids, cache: Mutex::new(HashMap::new()), split: pretokenize, norm: true, whole: false })
     }
 
     fn bpe_tiktoken(&self, piece: &[u8]) -> Vec<u32> {
@@ -298,6 +303,7 @@ impl Tokenizer {
             self.bpe_tiktoken(piece.as_bytes())
         } else {
             let mut w: Vec<u32> = piece.bytes().map(|b| self.byte_id[b as usize]).collect();
+            if self.whole { if let Some(&id) = self.vocab.get(&{ let t = byte_to_unicode(); piece.bytes().map(|b| t[b as usize]).collect::<String>() }) { w = vec![id]; } }
             loop {
                 let mut best: Option<(u32, usize, u32)> = None;
                 for i in 0..w.len().saturating_sub(1) {
@@ -329,8 +335,8 @@ impl Tokenizer {
         if self.tiktoken_mode {
             for p in pretokenize(s) { out.extend(self.bpe(&p)); }
         } else {
-            let s = nfc(s);
-            for p in pretokenize(&s) { out.extend(self.bpe(&p)); }
+            let s = if self.norm { nfc(s) } else { std::borrow::Cow::Borrowed(s) };
+            for p in (self.split)(&s) { out.extend(self.bpe(&p)); }
         }
     }
 
