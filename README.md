@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20prose%20%7C%203430%20prefill-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
   <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%201065%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
   <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
-  <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-103%20edit%20%7C%2089%20math%20%7C%20195%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
+  <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-103%20edit%20%7C%2089%20math%20%7C%20202%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
 </p>
 
 ```
@@ -88,9 +88,9 @@ Dense 52-layer NVFP4 (14.6 GiB) + DFlash-2 23-node branching speculative tree (`
 |---|---:|
 | **Decode (greedy, 1 stream)** | **89 math / 84 edit / 75 code / 42–45 prose tok/s** *(plain: 14.0)* |
 | **Decode (`T=1.0`, 1 stream)** | **103 edit / 73 math / 59 code / 38–56 prose tok/s** |
-| **4-Stream Aggregate (GSM8K)** | **195 tok/s** |
+| **4-Stream Aggregate (GSM8K)** | **202 tok/s** |
 | **Round Timing (`ROWS=24`)** | **10.8 ms draft + 75.4–76.8 ms verify** *(65.8 ms DRAM floor)* |
-| **Prefill (`8K` context)** | **936 tok/s** *(103K needles 100% found)* |
+| **Prefill, served (3.5K / 28K / 90K prompt)** | **1,195 / 1,116 / 933 tok/s** *(previously 964 / 897 / 769; 103K needles 100% found)* |
 | **GSM8K-300 (greedy, low effort)** | **297/300 (99.0%)** |
 | **Parity & Reference** | **250/250 token-identical** (greedy & `T=1`), NumPy ref `16/16` (`KL 5.8e-5`) |
 

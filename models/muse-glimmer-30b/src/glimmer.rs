@@ -23,6 +23,12 @@ pub const NC: usize = 1024;
 /// rows of a decode (graphed) pass
 pub const DROWS: usize = 128;
 const RING: usize = 8;
+/// GLIMMER_PF bits: the prompt kernels, for passes of at least PF_MIN rows (0 = the decode kernels)
+pub const PF_GEMM: usize = 1;
+pub const PF_ATT: usize = 2;
+/// below this the 128-token tiles of the prompt kernels are too empty to pay off (measured crossover: 192-256 rows)
+const PF_MIN: usize = 224;
+const T4_SM: usize = 2 * 128 * (80 + 272);
 
 pub fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
 pub fn soft(x: f32) -> f32 { CAP * (x * MUL / CAP).tanh() }
@@ -61,7 +67,7 @@ impl Meta {
     pub fn col(&self, c: usize) -> u64 { self.d.ptr + (c * self.cap * 4) as u64 }
 }
 
-pub struct K { _m: Module, pub embed: Func, pub add_norm: Func, pub swiglu: Func, pub prep: Func, pub attn_t: Func, pub attn_d: Func, attn_tree: Func, compact: Func, pub red: Func, pub cands: Func, pub copy: Func, pub conv: Func, g4: [Func; 4], g4x: [Func; 4], g4_sum: Func, w4_check: Func, pub gather_fp4: Func }
+pub struct K { _m: Module, pub embed: Func, pub add_norm: Func, pub swiglu: Func, pub prep: Func, pub attn_t: Func, attn_t16: Func, pub attn_d: Func, attn_tree: Func, compact: Func, pub red: Func, pub cands: Func, pub copy: Func, pub conv: Func, g4: [Func; 4], g4x: [Func; 4], g4_sum: Func, w4_check: Func, pub gather_fp4: Func }
 struct Layer { n_in: u64, n_pa: u64, n_pf: u64, n_po: u64, q: Lin, k: Lin, v: Lin, g: Lin, o: Lin, gate: Lin, up: Lin, down: Lin }
 
 /// `rows` attention blocks: runs of consecutive rows of one slot, at most `max` each: (first row, rows, slot, noncausal end)
@@ -87,6 +93,9 @@ pub struct Glimmer {
     pub g4_min: usize, g4_xs: bool, g4_ks: (usize, usize),
     /// debug: residual after each half layer, host copies
     pub trace: RefCell<Option<Vec<Vec<u16>>>>,
+    _mpf: Module, pf_gemm: Func, pub pf: usize,
+    /// GLIMMER_KPROF=1: time of every kernel of a prompt pass on its own, by name
+    kprof: bool, pub kms: RefCell<HashMap<&'static str, (f64, usize)>>,
 }
 
 pub const TREE_NODES: usize = 32;
@@ -109,8 +118,10 @@ impl Glimmer {
         let w = Weights::load(&v, &|n| (n.starts_with("model.language_model.") || n.starts_with("lm_head.")) && !n.ends_with("input_scale"), true, true)?;
         let m = Module::load(cuda::cubin("glimmer"))?;
         let f = |n: &str| m.func(n);
-        let kn = K { embed: f("gl_embed")?, add_norm: f("gl_add_norm")?, swiglu: f("gl_swiglu")?, prep: f("gl_attn_prep")?, attn_t: f("gl_attn_t8")?, attn_d: f("gl_attn_d16")?, attn_tree: f("gl_attn_tree")?, compact: f("gl_compact")?,
+        let kn = K { embed: f("gl_embed")?, add_norm: f("gl_add_norm")?, swiglu: f("gl_swiglu")?, prep: f("gl_attn_prep")?, attn_t: f("gl_attn_t8")?, attn_t16: f("gl_attn_t16")?, attn_d: f("gl_attn_d16")?, attn_tree: f("gl_attn_tree")?, compact: f("gl_compact")?,
                      red: f("gl_attn_red")?, cands: f("gl_cands")?, copy: f("gl_copy")?, conv: f("gl_conv")?, g4: [f("gl_g4_c1")?, f("gl_g4_c2")?, f("gl_g4_c3")?, f("gl_g4_c4")?], g4x: [f("gl_g4x_c1")?, f("gl_g4x_c2")?, f("gl_g4x_c3")?, f("gl_g4x_c4")?], g4_sum: f("gl_g4_sum")?, w4_check: f("gl_w4_check")?, gather_fp4: f("gl_gather_fp4")?, _m: m };
+        let mpf = Module::load(cuda::cubin("glimmer_pf"))?;
+        let pf_gemm = mpf.func("glp_gemm")?; pf_gemm.set_max_dyn_smem(T4_SM as i32)?;
         let p = "model.language_model.";
         let mut layers = vec![];
         for li in 0..NL {
@@ -130,19 +141,31 @@ impl Glimmer {
         let lrows = DROWS;
         Ok(Glimmer { dir: dir.to_string(), tc: Tc::load()?, s: Stream::new()?, kn, layers, embed, head, norm, ifr, kc, vc, cap, mmax, nslot,
             skp: b(16 << 20)?, x: b(mmax * D * 2)?, r: b(mmax * D * 2)?, y: b(mmax * D * 2)?, q: b(mmax * 8192)?, k: b(mmax * 512)?, v: b(mmax * 512)?, g: b(mmax * 8192)?, ao: b(mmax * 8192)?,
-            tmp: b(32 << 20)?, mg: b(mmax * I * 2)?, mu: b(mmax * I * 2)?, act: b(mmax * I * 2)?, rs1: b(mmax * 4)?, rs2: b(mmax * 4)?, cat: b(mmax * D * 10)?,
+            tmp: b((32 << 20).max(mmax * 32 * 528 * 2))?, mg: b(mmax * I * 2)?, mu: b(mmax * I * 2)?, act: b(mmax * I * 2)?, rs1: b(mmax * 4)?, rs2: b(mmax * 4)?, cat: b(mmax * D * 10)?,
             hx: b(lrows * D * 2)?, logits: b(lrows * VOCAB * 4)?, lrows, c_cnt: b(lrows * 4)?, c_z: b(lrows * 4)?, c_ids: b(lrows * NC * 4)?, c_val: b(lrows * NC * 4)?,
             h_c: Pinned::new(lrows * (8 + NC * 8))?, mp: Meta::new(mmax, 8)?, md: Meta::new(DROWS, 10)?, mm: Meta::new(16, 20)?, bufs, graphs: RefCell::new(HashMap::new()),
-            use_graph: env_usize("FERRITE_GRAPH", 1) != 0, a4: env_usize("GLIMMER_A4", 0) != 0, taps_on: true, auto_cls: true, g4_min: env_usize("GLIMMER_G4_MIN", 1), g4_xs: env_usize("GLIMMER_G4_XS", 1) != 0, g4_ks: (env_usize("GLIMMER_G4_KSD", 3), env_usize("GLIMMER_G4_KSO", 2)), trace: RefCell::new(None), _w: w })
+            use_graph: env_usize("FERRITE_GRAPH", 1) != 0, a4: env_usize("GLIMMER_A4", 0) != 0, taps_on: true, auto_cls: true, g4_min: env_usize("GLIMMER_G4_MIN", 1), g4_xs: env_usize("GLIMMER_G4_XS", 1) != 0, g4_ks: (env_usize("GLIMMER_G4_KSD", 3), env_usize("GLIMMER_G4_KSO", 2)), trace: RefCell::new(None), _mpf: mpf, pf_gemm, pf: env_usize("GLIMMER_PF", 0xFFFF), kprof: env_usize("GLIMMER_KPROF", 0) != 0, kms: Default::default(), _w: w })
     }
 
     pub fn l1(&self, f: &Func, g: usize, b: u32, a: &mut [*mut std::ffi::c_void]) -> R<()> { self.l3(f, (g, 1, 1), b, a) }
     pub fn l3(&self, f: &Func, g: (usize, usize, usize), b: u32, a: &mut [*mut std::ffi::c_void]) -> R<()> {
         unsafe { f.launch((g.0 as u32, g.1 as u32, g.2 as u32), (b, 1, 1), 0, self.s.s, a)?; } Ok(())
     }
+    fn kp<F: FnOnce() -> R<()>>(&self, name: &'static str, f: F) -> R<()> {
+        if !self.kprof { return f(); }
+        self.s.sync()?; let t0 = std::time::Instant::now(); f()?; self.s.sync()?;
+        let mut m = self.kms.borrow_mut(); let e = m.entry(name).or_insert((0.0, 0)); e.0 += t0.elapsed().as_secs_f64() * 1e3; e.1 += 1; Ok(())
+    }
     /// y = (ys *) x W^T for bf16 rows, bf16 out. a4 = the rows are already NVFP4-snapped (exact on the native 4-bit kernels)
     pub fn mm(&self, mats: &[(u64, u64, f32, usize, u64, usize)], x: u64, k: usize, m: usize, a4: bool) -> R<()> {
         if self.g4_ok(m, k) { return self.g4(&mats.iter().map(|q| (q.0, q.1, q.2, q.3, q.4, false)).collect::<Vec<_>>(), x, k, m); }
+        if self.pf & PF_GEMM != 0 && m >= PF_MIN && !a4 {
+            for &(w, ws, g, n, y, ldy) in mats {
+                let (x_, ldy_) = (x, (ldy & !BF16_OUT) as i32);
+                unsafe { self.pf_gemm.launch((((m + 127) / 128) as u32, ((n + 127) / 128) as u32, 1), (256, 1, 1), T4_SM as u32, self.s.s, &mut args![w, ws, g, x_, k as i32, y, ldy_, n as i32, k as i32, m as i32])?; }
+            }
+            return Ok(());
+        }
         self.tc.gx.no_a4.set(!a4);
         let r = self.tc.multi(FP4, mats, x, k, k, m, 4 * self.mmax, self.skp.ptr, &self.s);
         self.tc.gx.no_a4.set(false); r
@@ -176,35 +199,37 @@ impl Glimmer {
     pub fn n_split_swa(nblk: usize, nkv: usize) -> i32 { if nblk <= 8 && nkv == 2 { env_usize("GLIMMER_NS_SWA", 8) as i32 } else { Self::n_split(nblk, nkv) } }
     fn tr(&self, m: usize) -> R<()> { if let Some(t) = self.trace.borrow_mut().as_mut() { self.s.sync()?; t.push(self.r.download::<u16>(m * D)?); } Ok(()) }
 
+    /// a prompt pass that uses the 16-row attention blocks
+    fn wide(&self, m: usize) -> bool { self.pf & PF_ATT != 0 && m >= PF_MIN }
     fn body(&self, m: usize, nblk: usize, mt: &Meta, tree: bool) -> R<()> {
         let (tok, pos, slot, blk) = (mt.col(0), mt.col(1), mt.col(2), mt.col(4));
         let (kn, cap, z) = (&self.kn, self.cap as i32, 0u64);
-        let ns = Self::n_split(nblk, 2);
+        let wide = self.wide(m); let ns = Self::n_split(nblk, 2);
         let (x, r, y) = (self.x.ptr, self.r.ptr, self.y.ptr);
         let snap = self.a4 as i32;
-        self.l1(&kn.embed, m, 256, &mut args![self.embed.w, self.embed.ws, self.embed.g, tok, 1i32, 1e-5f32, r])?;
+        self.kp("embed", || self.l1(&kn.embed, m, 256, &mut args![self.embed.w, self.embed.ws, self.embed.g, tok, 1i32, 1e-5f32, r]))?;
         let mut prev = (0u64, 0u64, 0u64);      // y, its row scales, its post norm
         let ys2 = if self.a4 { self.rs2.ptr } else { 0 };
         for (li, l) in self.layers.iter().enumerate() {
-            self.l1(&kn.add_norm, m, 256, &mut args![prev.0, prev.1, r, prev.2, 1e-8f32, l.n_in, 1e-5f32, 1i32, 0i32, z, x])?;
+            self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![prev.0, prev.1, r, prev.2, 1e-8f32, l.n_in, 1e-5f32, 1i32, 0i32, z, x]))?;
             if li > 0 { self.tr(m)?; self.tap(li - 1, m)?; }
-            self.mm(&[l.q.to(self.q.ptr), l.k.to(self.k.ptr), l.v.to(self.v.ptr), l.g.to(self.g.ptr)], x, D, m, false)?;
+            self.kp("gemm qkvg", || self.mm(&[l.q.to(self.q.ptr), l.k.to(self.k.ptr), l.v.to(self.v.ptr), l.g.to(self.g.ptr)], x, D, m, false))?;
             let glob = li % 4 == 3;
             let (ifr, win, lns) = if glob { (0u64, 0i32, ns) } else { (self.ifr.ptr, WIN as i32, Self::n_split_swa(nblk, 2)) };
-            self.l3(&kn.prep, (5, m, 1), 256, &mut args![self.q.ptr, self.k.ptr, self.v.ptr, 32i32, 2i32, z, z, 3.87f32, ifr, pos, slot, if tree { mt.col(5) } else { 0 }, cap, self.kc[li].ptr, self.vc[li].ptr])?;
+            self.kp("prep", || self.l3(&kn.prep, (5, m, 1), 256, &mut args![self.q.ptr, self.k.ptr, self.v.ptr, 32i32, 2i32, z, z, 3.87f32, ifr, pos, slot, if tree { mt.col(5) } else { 0 }, cap, self.kc[li].ptr, self.vc[li].ptr]))?;
             if tree { self.l3(&kn.attn_tree, (2, nblk, lns as usize), 256, &mut args![self.q.ptr, self.kc[li].ptr, self.vc[li].ptr, pos, blk, mt.col(6), 2i32, cap, win, self.tmp.ptr])?; }
-            else { self.l3(&kn.attn_t, (2, nblk, lns as usize), 256, &mut args![self.q.ptr, self.kc[li].ptr, self.vc[li].ptr, pos, blk, 2i32, cap, win, self.tmp.ptr])?; }
-            self.l3(&kn.red, (4, m, 1), 256, &mut args![self.tmp.ptr, lns, 32i32, self.g.ptr, self.ao.ptr])?;
-            self.mm(&[l.o.to(y)], self.ao.ptr, 4096, m, false)?;
-            self.l1(&kn.add_norm, m, 256, &mut args![y, z, r, l.n_pa, 1e-8f32, l.n_pf, 1e-5f32, 1i32, snap, self.rs1.ptr, x])?;
+            else { self.kp(if glob { "attn global" } else { "attn window" }, || self.l3(if wide { &kn.attn_t16 } else { &kn.attn_t }, (2, nblk, lns as usize), if wide { 512 } else { 256 }, &mut args![self.q.ptr, self.kc[li].ptr, self.vc[li].ptr, pos, blk, 2i32, cap, win, self.tmp.ptr]))?; }
+            self.kp("red", || self.l3(&kn.red, (4, m, 1), 256, &mut args![self.tmp.ptr, lns, 32i32, self.g.ptr, self.ao.ptr]))?;
+            self.kp("gemm o", || self.mm(&[l.o.to(y)], self.ao.ptr, 4096, m, false))?;
+            self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![y, z, r, l.n_pa, 1e-8f32, l.n_pf, 1e-5f32, 1i32, snap, self.rs1.ptr, x]))?;
             self.tr(m)?;
-            self.mm(&[l.gate.to(self.mg.ptr), l.up.to(self.mu.ptr)], x, D, m, self.a4)?;
+            self.kp("gemm gate+up", || self.mm(&[l.gate.to(self.mg.ptr), l.up.to(self.mu.ptr)], x, D, m, self.a4))?;
             let gs = if self.a4 { self.rs1.ptr } else { 0 };
-            self.l1(&kn.swiglu, m, 1024, &mut args![self.mg.ptr, self.mu.ptr, gs, snap, self.rs2.ptr, self.act.ptr])?;
-            self.mm(&[l.down.to(y)], self.act.ptr, I, m, self.a4)?;
+            self.kp("swiglu", || self.l1(&kn.swiglu, m, 1024, &mut args![self.mg.ptr, self.mu.ptr, gs, snap, self.rs2.ptr, self.act.ptr]))?;
+            self.kp("gemm down", || self.mm(&[l.down.to(y)], self.act.ptr, I, m, self.a4))?;
             prev = (y, ys2, l.n_po);
         }
-        self.l1(&kn.add_norm, m, 256, &mut args![prev.0, prev.1, r, prev.2, 1e-8f32, self.norm, 1e-5f32, 0i32, 0i32, z, x])?;
+        self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![prev.0, prev.1, r, prev.2, 1e-8f32, self.norm, 1e-5f32, 0i32, 0i32, z, x]))?;
         self.tr(m)
     }
     fn tap(&self, li: usize, m: usize) -> R<()> {
@@ -235,7 +260,7 @@ impl Glimmer {
         if m == 0 || m > self.mmax || nh > self.lrows { return Err(format!("glimmer: {m} rows, {nh} heads").into()); }
         if let Some(r) = rows.iter().find(|r| r.pos >= self.cap || r.slot >= self.nslot || r.tok as usize >= VOCAB) { return Err(format!("glimmer: bad row {r:?}").into()); }
         if self.auto_cls { self.tc.cls.set(if m <= 4 { 1 } else { 2 }); self.tc.coal_max.set(8); }
-        let blk = blocks(rows, 8); let nblk = blk.len() / 4;
+        let blk = blocks(rows, if self.wide(m) { 16 } else { 8 }); let nblk = blk.len() / 4;
         let col = |f: &dyn Fn(&Row) -> i32| rows.iter().map(f).collect::<Vec<i32>>();
         let (t, p, sl) = (col(&|r| r.tok as i32), col(&|r| r.pos as i32), col(&|r| r.slot as i32));
         let te: Vec<i32> = heads.iter().map(|h| (if h.1 > 0.0 { h.1 } else { 1.0 }).to_bits() as i32).collect();
@@ -281,6 +306,19 @@ impl Glimmer {
     pub fn copy_prefix(&self, from: usize, to: usize, n: usize) -> R<()> {
         for c in self.kc.iter().chain(&self.vc) { cuda::copy_d2d(c.ptr + (to * self.cap * 512) as u64, c.ptr + (from * self.cap * 512) as u64, n * 512, &self.s)?; }
         Ok(())
+    }
+    /// After a prompt pass: (loss, top-1 hit) of rows a.. against `next`, a slice of at most DROWS tokens
+    pub fn pass_loss(&self, a: usize, next: &[u32]) -> R<Vec<(f64, bool)>> {
+        let n = next.len(); let ix: Vec<i32> = (a..a + n).map(|i| i as i32).collect();
+        self.md.put(&[(0, &ix), (3, &vec![1f32.to_bits() as i32; n])], &self.s)?;
+        self.l3(&self.kn.copy, (D / 256, n, 1), 256, &mut args![self.x.ptr, D as i32, 0i32, self.md.col(0), self.hx.ptr, D as i32, 0i32, D as i32])?;
+        self.head_pass(self.hx.ptr, n, self.md.col(3))?;
+        let mut o = vec![];
+        for (r, c) in self.cands(n)?.iter().enumerate() {
+            let t = next[r]; let x = match c.c.iter().find(|x| x.0 == t) { Some(x) => x.1, None => self.logits.download_at::<f32>(r * VOCAB + t as usize, 1)?[0] };
+            o.push((-((soft(x) - soft(c.c[0].1)) as f64) + (c.z as f64).ln(), c.c[0].0 == t));
+        }
+        Ok(o)
     }
     pub fn full_row(&self, r: usize) -> R<Vec<f32>> { self.s.sync()?; Ok(self.logits.download_at::<f32>(r * VOCAB, VOCAB)?) }
     /// The first `n` head rows' candidates (waits for the pass).
@@ -392,3 +430,66 @@ pub fn cli_gemm(dir: &str, ms: &str) -> R<()> {
     Ok(())
 }
 fn half_bits(x: f32) -> u16 { (x.to_bits() >> 16) as u16 }
+
+fn read_ids(p: &str) -> R<Vec<u32>> { Ok(std::fs::read_to_string(p)?.split_whitespace().map(|x| x.parse().unwrap()).collect()) }
+
+/// `glimmer-pfbench <model> <ids> <rows per pass> <prompt lengths,..>`: prompt speed without the drafter (the ids repeat if too short)
+pub fn cli_pfbench(dir: &str, ids: &str, mmax: usize, lens: &[usize]) -> R<()> {
+    let _d = cuda::Device::open(0)?; let ids = read_ids(ids)?;
+    let g = Glimmer::load(dir, 1, lens.iter().max().unwrap() + 64, mmax)?;
+    for (k, &n) in std::iter::once(&512).chain(lens).enumerate() {
+        g.kms.borrow_mut().clear(); let t0 = std::time::Instant::now(); let mut p = 0;
+        while p < n { let e = (p + mmax).min(n); let rows: Vec<Row> = (p..e).map(|i| Row { slot: 0, tok: ids[i % ids.len()], pos: i }).collect(); g.forward(&rows, &if e == n { vec![(e - p - 1, 1.0)] } else { vec![] })?; g.s.sync()?; p = e; }
+        if k == 0 { continue; }                                         // the first run warms up
+        let ms = t0.elapsed().as_secs_f64() * 1e3; println!("prompt {n:6} tokens, {mmax} rows per pass: {ms:9.1} ms = {:.0} tok/s", n as f64 * 1e3 / ms);
+        let mut v: Vec<_> = g.kms.borrow().iter().map(|(k, x)| (*k, x.0, x.1)).collect(); v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (k, x, c) in v { println!("    {k:14} {x:9.1} ms  x{c}"); }
+    }
+    Ok(())
+}
+/// `glimmer-pfcheck <model> <ids> <bits:rows,..> [tokens]`: loss, K/V hash and speed of prompt passes per GLIMMER_PF setting, paired with the first
+pub fn cli_pfcheck(dir: &str, ids: &str, sets: &str, tokens: usize) -> R<()> {
+    let _d = cuda::Device::open(0)?; let mut ids = read_ids(ids)?; ids.truncate(tokens); let n = ids.len();
+    let sets: Vec<(usize, usize)> = sets.split(',').map(|x| { let (a, b) = x.split_once(':').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) }).collect();
+    let mut g = Glimmer::load(dir, 1, n + 64, sets.iter().map(|x| x.1).max().unwrap())?; let mut base: Option<Vec<(f64, bool)>> = None;
+    for (bits, rows) in sets {
+        g.pf = bits; let (mut o, mut t, mut p): (Vec<(f64, bool)>, f64, usize) = (vec![], 0.0, 0);
+        while p < n { let e = (p + rows).min(n); let r: Vec<Row> = (p..e).map(|i| Row { slot: 0, tok: ids[i], pos: i }).collect();
+            g.s.sync()?; let t0 = std::time::Instant::now(); g.forward(&r, &[])?; g.s.sync()?; t += t0.elapsed().as_secs_f64();
+            let last = e.min(n - 1); let mut a = p; while a < last { let b = (a + DROWS).min(last); o.extend(g.pass_loss(a - p, &ids[a + 1..b + 1])?); a = b; } p = e; }
+        let mut h = 0xcbf29ce484222325u64; for c in g.kc.iter().chain(&g.vc) { for x in c.download_at::<u64>(0, n * 64)? { h = (h ^ x).wrapping_mul(0x100000001b3); } }
+        let m = |v: &[(f64, bool)]| (v.iter().map(|x| x.0).sum::<f64>() / v.len() as f64, 100.0 * v.iter().filter(|x| x.1).count() as f64 / v.len() as f64);
+        let (l, top) = m(&o); print!("pf {bits:3} rows {rows:4}: loss {l:.5}  top-1 {top:.2}%  K/V {h:016x}  {:.0} tok/s", n as f64 / t);
+        match &base { None => { println!(); base = Some(o); }
+            Some(b) => { let d: Vec<f64> = o.iter().zip(b).map(|(x, y)| x.0 - y.0).collect(); let mu = d.iter().sum::<f64>() / d.len() as f64; let se = (d.iter().map(|x| (x - mu).powi(2)).sum::<f64>()).sqrt() / d.len() as f64;
+                println!("  | vs first {mu:+.5} +- {se:.5}"); } }
+    }
+    Ok(())
+}
+
+/// `glimmer-pfexact <model> <ids>`: error of the prompt GEMMs (GLIMMER_PF 0 and 1) against f64 products, on real weights and activations
+pub fn cli_pfexact(dir: &str, ids: &str) -> R<()> {
+    let _d = cuda::Device::open(0)?; let ids = read_ids(ids)?; let m = 1024; let mut g = Glimmer::load(dir, 1, 4096, m)?;
+    let f = |x: u16| f32::from_bits((x as u32) << 16) as f64;
+    let e4m3 = |b: u8| { let (e, q) = ((b >> 3) & 15, (b & 7) as f64); (if e == 0 { q / 8.0 * 2f64.powi(-6) } else { (1.0 + q / 8.0) * 2f64.powi(e as i32 - 7) }) * if b & 128 != 0 { -1.0 } else { 1.0 } };
+    const V: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let mut tot = [[0f64; 2]; 2];           // [path][signed relative error, squared relative error]
+    for li in [0usize, 9, 21, 33, 45, 51] {
+        g.pf = 1; let rows: Vec<Row> = (0..m).map(|i| Row { slot: 0, tok: ids[i], pos: i }).collect(); g.forward(&rows, &[])?; g.s.sync()?;     // buffers now hold the last layer's activations
+        for (name, lin, x) in [("up", g.layers[li].up, g.x.ptr), ("down", g.layers[li].down, g.act.ptr)] {
+            let (n, k) = (lin.n, lin.k); let xb = DBuf::new(m * k * 2)?; cuda::copy_d2d(xb.ptr, x, m * k * 2, &g.s)?; g.s.sync()?;
+            let xh = xb.download::<u16>(m * k)?; let y = DBuf::new(m * n * 2)?;
+            let raw = |ptr: u64, len: usize| -> R<Vec<u8>> { let t = DBuf::new(len)?; cuda::copy_d2d(t.ptr, ptr, len, &g.s)?; g.s.sync()?; Ok(t.download::<u8>(len)?) };
+            let nr = 32; let (w, sc) = (raw(lin.w, nr * k / 2)?, raw(lin.ws, nr * k / 16)?);
+            let mut r = vec![0f64; 32 * nr];
+            for t in 0..32 { for j in 0..nr { let mut a = 0.0; for c in 0..k { let q = (w[j * k / 2 + c / 2] >> ((c & 1) * 4)) & 15; let v = V[(q & 7) as usize] * if q & 8 != 0 { -1.0 } else { 1.0 }; a += v * e4m3(sc[j * k / 16 + c / 16]) * f(xh[t * 31 * k + c]); } r[t * nr + j] = a * lin.g as f64; } }
+            let mut o = format!("layer {li:2} {name:4}");
+            for pf in 0..2 { g.pf = pf; g.mm(&[lin.to(y.ptr)], xb.ptr, k, m, false)?; g.s.sync()?; let yh = y.download::<u16>(m * n)?; let (mut e, mut e2, mut ss) = (0.0, 0.0, 0.0);
+                for t in 0..32 { for j in 0..nr { let (a, b) = (f(yh[t * 31 * n + j]), r[t * nr + j]); e += (a - b) * b.signum(); e2 += (a - b) * (a - b); ss += b * b; } }
+                let rel = (e2 / ss).sqrt(); tot[pf][0] += e / ss.sqrt(); tot[pf][1] += e2 / ss; o += &format!("   pf {pf}: relative error {rel:.3e}, bias {:+.1e}", e / ss.sqrt() / 32.0); }
+            println!("{o}");
+        }
+    }
+    println!("all: pf 0 {:.4e}   pf 1 {:.4e}   (bf16 output rounding alone is about 2.1e-3)", (tot[0][1] / 12.0).sqrt(), (tot[1][1] / 12.0).sqrt());
+    Ok(())
+}

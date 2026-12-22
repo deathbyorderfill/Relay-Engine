@@ -19,8 +19,8 @@ Not supported: images and video (HTTP 400), namespace tools.
 |---|---|
 | Decode, one stream, greedy, 200-250 tokens | math 89, edit 84, code 75, prose 42-45 tok/s (plain greedy without drafter: 14.0) |
 | Decode, one stream, temperature 1 | edit 103, math 73, code 59, prose 38-56 tok/s |
-| 4 streams (GSM8K) | 195 tok/s total |
-| Prompt | 936 tok/s at 8k tokens; first answer to a 103k prompt after 141 s with other requests running |
+| 4 streams (GSM8K) | 202 tok/s total |
+| Prompt | 1,195 tok/s at 3.5k tokens, 1,116 at 28k, 933 at 90k (2026-12-22, see below) |
 | One round | draft 10.8 ms + verify 75.4-76.8 ms for 24 rows (14.6 GiB of weights per pass, memory roof 238 GB/s = 65.8 ms) |
 
 | Gate | Result |
@@ -40,6 +40,29 @@ Not supported: images and video (HTTP 400), namespace tools.
   position with a fixed split count (`GLIMMER_NS_SWA=8` on the 39 SWA-2048 layers, 24 on global layers), so a token's result does not depend on what it is batched with.
 - Lossless 125,894-row drafter `lm_head` sub-head (`GLIMMER_SUBHEAD=1`, `0` disables): gathers unmodified NVFP4 rows for printable ASCII BPE tokens + English typographic punctuation (`— – ‘ ’ “ ” …`) + special tokens into a compact matrix (`-1.3 ms` per draft round, `0.00` lost acceptance on English prose, token-identical verified output).
 - `GLIMMER_A4=0`: MLP activations stay 16 bit. The 4-bit mode is lossier (loss 0.7236) and very sensitive to rounding.
+
+## Prefill rewrite, 2026-12-22
+
+Both builds served the same prompts, default settings, one stream.
+
+| Prefill | Previous | Now | Change |
+|---|---:|---:|---:|
+| 904 tokens | 930 tok/s | **1,088 tok/s** | +17% |
+| 3,454 tokens | 964 tok/s | **1,195 tok/s** | +24% |
+| 6,536 tokens | 942 tok/s | **1,166 tok/s** | +24% |
+| 27,754 tokens | 897 tok/s | **1,116 tok/s** | +24% |
+| 90,154 tokens | 769 tok/s | **933 tok/s** | +21% |
+
+| Same-day comparison | Previous | Now |
+|---|---:|---:|
+| GSM8K-200, 4 streams | 197/200 @ 201.5 tok/s | 196/200 @ 202.1 tok/s |
+| Tokens per round, 32 passages | 3.99 | 4.01 |
+
+- `glp_gemm` (`engine/kernels/fp4_tile.h`, shared with NemoChonk Flash): 128 x 128 tiles, NVFP4 weights decoded exactly to BF16. Its error against
+  f64 products equals the older kernel's (1.656e-3, all of it BF16 output rounding). Paired loss: +0.0016 +- 0.0006 on one text, -0.0003 +- 0.0004 on another.
+- `gl_attn_t16`: 16 rows per attention block in prompt passes, about 10% faster.
+- Used for passes of 224 rows and more; shorter ones stay on the decode kernels, which are faster there. `GLIMMER_PF=0` turns it off.
+- Results do not depend on the pass size: 1024, 2048 and 4096 rows give identical K/V.
 
 ## Branching drafts
 
@@ -63,4 +86,5 @@ has this problem; Glimmer no longer uses it.
 ## Tools
 
 `relay glimmer-bench <model> <drafter|-> <dir of .ids> [tokens]`, `glimmer-score <model> <ids> [window]`, `glimmer-pass <model> <rows,..> [ctx]`,
-`glimmer-gemm <model> <rows,..>`, `glimmer-ref <model> <refdir>`, `eval/gsm.py`, `eval/gates.py`, `tok_check/check.py`.
+`glimmer-gemm <model> <rows,..>`, `glimmer-ref <model> <refdir>`,
+`glimmer-pfbench <model> <ids> <rows> <lengths>`, `glimmer-pfcheck <model> <ids> <bits:rows,..> [tokens]`, `glimmer-pfexact <model> <ids>`, `eval/gsm.py`, `eval/gates.py`, `tok_check/check.py`.

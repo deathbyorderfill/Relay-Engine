@@ -415,6 +415,7 @@ __device__ __forceinline__ void attn_impl(const bf16* __restrict__ Q, const bf16
     const int* __restrict__ rpos, const int4* blk, int nkv, int cap, int win, float* __restrict__ tmp) { PDL_ENTRY attn_impl<HPK, NW, false>(Q, KC, VC, rpos, blk, nullptr, nkv, cap, win, tmp); }
 ATTN(gl_attn_t8, 16, 8)      // target, 8 rows per block
 ATTN(gl_attn_t4, 16, 4)      // target, 4 rows per block
+ATTN(gl_attn_t16, 16, 16)    // target, prompt passes: 16 rows per block, so each key is read half as often
 ATTN(gl_attn_d16, 4, 4)      // drafter, 16 rows per block
 extern "C" __global__ void __launch_bounds__(256) gl_attn_tree(const bf16* __restrict__ Q, const bf16* __restrict__ KC, const bf16* __restrict__ VC,
     const int* __restrict__ rpos, const int4* blk, const uint8_t* path, int nkv, int cap, int win, float* __restrict__ tmp) { PDL_ENTRY attn_impl<16, 8, true>(Q, KC, VC, rpos, blk, path, nkv, cap, win, tmp); }
