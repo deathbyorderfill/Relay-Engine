@@ -28,7 +28,7 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 ## Promoted Models
 
 <p align="center">
-  <img src="docs/assets/spark-models.png" alt="Four models on one DGX Spark: NemoChonk Nano 95B-A7B, NemoChonk Flash 422B-A24B, Qwen4 35B-A3B and Muse Glimmer 1.5 30B, with decode speed, prompt speed and accuracy" width="900" />
+  <img src="docs/assets/spark-speed.png" alt="Bar charts of tokens per second on one DGX Spark. Code, one request: NemoChonk Nano 105, NemoChonk Flash 41, Qwen4 256, Muse Glimmer 59. Prose: 90, 33, 137, 38 to 56. Four requests at once: 164, not measured, 376, 202. Reading the prompt: 4,378, 1,065, 8,128, 1,195." width="900" />
 </p>
 
 ### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
