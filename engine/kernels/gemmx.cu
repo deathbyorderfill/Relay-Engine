@@ -528,6 +528,7 @@ __device__ __forceinline__ void gx_dense_impl(const GxArgs& a, const uint8_t* __
         extern __shared__ __align__(16) uint8_t gsm[]; gx_dense_impl<FL, NWR, NWC, CT, WT, S>(a, Xq, Xs, K, M, abl, gsm); }
 // (warp row groups, warp token groups, token fragments/warp, row fragments/warp):
 // 8x2x8x1 = 128 rows x 128 tokens / 512 threads; 4x2x8x2 = 128x128 / 256 (default); 8x1x8x1 = 128x64 / 256; 8x1x8x2 = 256x64 / 256
+GXD(0, 4, 2, 8, 2, 2)      // bf16 x bf16, 128 x 128 tiles
 GXD(3, 8, 2, 8, 1, 2) GXD(3, 4, 2, 8, 2, 2) GXD(3, 8, 1, 8, 1, 2) GXD(3, 8, 1, 8, 2, 2)
 // pf-gdn FERRITE_GDN_ZP: the default MXFP8 tile config with the gated-norm + MXFP8-pack epilogue (one matrix: GDN z)
 extern "C" __global__ void __launch_bounds__(256) gx_dense_zpost_f3_r4_t2_c8_w2_s2(const GxArgs a, const uint8_t* Xq, const uint8_t* Xs, int K, int M, int abl,

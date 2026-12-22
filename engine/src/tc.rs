@@ -203,7 +203,7 @@ impl Gx {
         let mut f = HashMap::new();
         let mut names: Vec<String> = vec!["gx_pack_mx8".into(), "gx_pack_nv4".into()];
         for fl in [0, 1, 3] { for ct in [8, 16] { names.push(format!("gx_roof_f{fl}_c{ct}")); } }
-        for (fl, nr, nt, ct, wt) in [(3, 8, 2, 8, 1), (3, 4, 2, 8, 2), (3, 8, 1, 8, 1), (3, 8, 1, 8, 2), (1, 8, 2, 8, 1), (1, 4, 2, 8, 2)] { names.push(format!("gx_dense_f{fl}_r{nr}_t{nt}_c{ct}_w{wt}_s2")); }
+        for (fl, nr, nt, ct, wt) in [(3, 8, 2, 8, 1), (3, 4, 2, 8, 2), (3, 8, 1, 8, 1), (3, 8, 1, 8, 2), (1, 8, 2, 8, 1), (1, 4, 2, 8, 2), (0, 4, 2, 8, 2)] { names.push(format!("gx_dense_f{fl}_r{nr}_t{nt}_c{ct}_w{wt}_s2")); }
         for gu in [0, 1] { for (nt, ct) in [(1, 4), (1, 8), (2, 8)] { names.push(format!("gx_moe_g{gu}_t{nt}_c{ct}_s2")); } }
         for (nt, ct) in [(1, 4), (1, 8), (2, 8)] {
             names.push(format!("gx_moe_gu_sw_nv4_t{nt}_c{ct}_s2"));

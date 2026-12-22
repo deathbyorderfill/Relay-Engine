@@ -81,7 +81,7 @@ impl NemoEngine {
         let (rtx, rrx) = channel::<Result<(), String>>();
         let dir = dir.to_string();
         std::thread::spawn(move || {
-            let (nslot, maxpos, mmax) = (env_usize("NEMO_SLOTS", 4), env_usize("NEMO_MAXPOS", 131072), env_usize("NEMO_MMAX", 1024));
+            let (nslot, maxpos, mmax) = (env_usize("NEMO_SLOTS", 4), env_usize("NEMO_MAXPOS", 131072), env_usize("NEMO_MMAX", 4096));
             let m = match Nemo::load(&dir, nslot, maxpos, mmax) { Ok(m) => m, Err(e) => { let _ = rtx.send(Err(e.to_string())); return; } };
             let _ = rtx.send(Ok(()));
             if let Err(e) = run(m, rx) { eprintln!("nemo: engine loop died: {e}"); std::process::exit(1); }
@@ -197,6 +197,7 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
     let mut waiting: std::collections::VecDeque<Job> = Default::default();
     let mut clock = 0u64;
     let mut prefill_turn = true;
+    let shared_chunk = env_usize("NEMO_SHARED_CHUNK", 1024);
     loop {
         // intake
         loop {
@@ -278,7 +279,8 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
         if do_prefill {
             let i = pf.unwrap();
             let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
-            let n = (plen - fed).min(m.mmax);
+            // large chunks are faster; while other sequences are decoding, smaller ones keep their pauses short
+            let n = (plen - fed).min(if dec.is_empty() { m.mmax } else { m.mmax.min(shared_chunk) });
             let rows: Vec<Row> = (0..n).map(|k| Row { slot: si, tok: seqs[i].job.r.prompt[fed + k], pos: fed + k }).collect();
             if let Some(buf) = &seqs[i].img_embs {
                 let mut src_idx = vec![];
@@ -313,7 +315,7 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
                     }
                     m.mtp_img(&mr, false, &msrc, buf.ptr, &src_idx, &dst_row)?;
                 } else {
-                    m.mtp(&mr, false, &msrc)?;
+                    m.mtp_cache(&mr, &msrc)?;
                 }
             }
             if done {

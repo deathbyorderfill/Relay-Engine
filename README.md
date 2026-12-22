@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/CUDA-sm__121a-76B900?style=flat&colorA=222222&logo=nvidia&logoColor=white" alt="CUDA sm_121a">
   <img src="https://img.shields.io/badge/DGX%20Spark-GB10%20240%20GB%2Fs-22D3EE?style=flat&colorA=222222" alt="DGX Spark GB10">
   <img src="https://img.shields.io/badge/deps-zero-34D399?style=flat&colorA=222222" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20tok%2Fs%20prose-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
+  <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20prose%20%7C%203430%20prefill-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
   <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%20830%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
   <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
   <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-103%20edit%20%7C%2089%20math%20%7C%20195%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
@@ -42,9 +42,12 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 | **Code (single stream)** | 57.5 tok/s | 73.4 tok/s | **104.3 tok/s** *(101.2 greedy)* |
 | **Math (single stream)** | 74.9 tok/s | 88.4 tok/s | **130.4 tok/s** *(120.8 greedy)* |
 | **4-Stream Aggregate** | — | 90.2 tok/s | **131.4 tok/s** *(158.3 greedy)* |
-| **Prefill (256 rows)** | — | 741 tok/s | **1,350 tok/s** |
+| **Prefill (8K prompt)** | — | 1,561 tok/s | **3,430 tok/s** *(2.2×)* |
+| **Prefill (32K prompt)** | — | 1,203 tok/s | **3,304 tok/s** *(2.7×)* |
 | **GSM8K-200** | 194/200 | 195/200 | **195/200 (97.5%)** |
 | **Decode-path loss (`mix1500`)** | 2.01527 | 2.02386 | **2.02229** |
+
+Decode rows were measured on 2026-12-19; the "Previous" prefill values are `main` before the 2026-12-21 prefill rewrite. Details and a same-day comparison: [model README](models/nemochonk-nano-95b/README.md).
 
 ### NemoChonk Flash 422B-A24B ([`models/nemochonk-flash-422b/`](models/nemochonk-flash-422b/README.md))
 
