@@ -14,6 +14,7 @@
   <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20tok%2Fs%20prose-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
   <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%20830%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
   <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
+  <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-103%20edit%20%7C%2089%20math%20%7C%20195%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
 </p>
 
 ```
@@ -71,6 +72,20 @@ Losslessly dead-neuron-pruned 16 early Clamped-ReLU² MoE layers (`-17.1 GiB` in
 | **1-Stream / 4-Stream / 8-Stream** | **200 / 376 / 492 tok/s** |
 | **Prefill (8K / 128K / 256K)** | **8,128 / 7,411 / 7,115 tok/s** |
 | **Determinism & Oracle** | `test-rowseq` PASS (0 flips), `test-prefilldet` PASS, `q4-oracle` 618/708 |
+
+### Muse-Glimmer-1.5-30B + DFlash-2 ([`models/muse-glimmer-30b/`](models/muse-glimmer-30b/README.md))
+
+Dense 52-layer NVFP4 (14.6 GiB) + DFlash-2 23-node branching speculative tree (`gl_attn_tree`) with shared-memory-staged `gl_g4x` (`204–236 GB/s` of the GB10 `238 GB/s` roof), vectorized `uint4` BF16 epilogues, SWA-tuned attention splits (`ns_swa=8`), and a lossless 125.9k-row ASCII+punctuation drafter sub-head (`GLIMMER_SUBHEAD=1`) delivering bit-identical output to plain decoding on a single NVIDIA DGX Spark GB10:
+
+| Metric (Single DGX Spark GB10) | **Muse-Glimmer-1.5-30B (NVFP4 + DFlash-2)** |
+|---|---:|
+| **Decode (greedy, 1 stream)** | **89 math / 84 edit / 75 code / 42–45 prose tok/s** *(plain: 14.0)* |
+| **Decode (`T=1.0`, 1 stream)** | **103 edit / 73 math / 59 code / 38–56 prose tok/s** |
+| **4-Stream Aggregate (GSM8K)** | **195 tok/s** |
+| **Round Timing (`ROWS=24`)** | **10.8 ms draft + 75.4–76.8 ms verify** *(65.8 ms DRAM floor)* |
+| **Prefill (`8K` context)** | **936 tok/s** *(103K needles 100% found)* |
+| **GSM8K-300 (greedy, low effort)** | **297/300 (99.0%)** |
+| **Parity & Reference** | **250/250 token-identical** (greedy & `T=1`), NumPy ref `16/16` (`KL 5.8e-5`) |
 
 ## On the Spark
 
