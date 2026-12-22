@@ -318,6 +318,7 @@ fn main() {
         "nemo-score" => nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
         "nemo-gemm-bench" => nemo::cli_gemm_bench(&a[2]),
         "nemo-bench" => nemo::cli_bench(&a[2]),
+        "nemo-decbench" => nemo::cli_decbench(&a[2], &a[3], a.get(4).map(|s| s.as_str()).unwrap_or("0,65535"), a.get(5).map(|s| s.as_str()).unwrap_or("1,2,3,4,16")),
         "nemo-pfcheck" => nemo::cli_pfcheck(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1024), a.get(5).map(|s| s.as_str()).unwrap_or("0,65535"), a.get(6).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX)),
         "nemo-pfbench" => nemo::cli_pfbench(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1024),
             &a.get(5).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or_else(|| vec![1024, 4096, 8192, 32768])),

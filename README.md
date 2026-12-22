@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/CUDA-sm__121a-76B900?style=flat&colorA=222222&logo=nvidia&logoColor=white" alt="CUDA sm_121a">
   <img src="https://img.shields.io/badge/DGX%20Spark-GB10%20240%20GB%2Fs-22D3EE?style=flat&colorA=222222" alt="DGX Spark GB10">
   <img src="https://img.shields.io/badge/deps-zero-34D399?style=flat&colorA=222222" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-79.5%20prose%20%7C%203430%20prefill-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
+  <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-90%20prose%20%7C%204380%20prefill-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
   <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%201065%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
   <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
   <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-103%20edit%20%7C%2089%20math%20%7C%20202%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
@@ -28,26 +28,27 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 ## Promoted Models
 
 <p align="center">
-  <img src="docs/assets/nemochonk-benchmark.png" alt="Single Spark Builds — NemoChonk Nano 95B-A7B and Flash 422B-A24B DGX Spark Benchmarks" width="900" />
+  <img src="docs/assets/spark-models.png" alt="Four models on one DGX Spark: NemoChonk Nano 95B-A7B, NemoChonk Flash 422B-A24B, Qwen4 35B-A3B and Muse Glimmer 1.5 30B, with decode speed, prompt speed and accuracy" width="900" />
 </p>
 
 ### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
 
-240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² activation-sparse column-major routed expert W2 (`531 GB/s` effective) + fused MTP speculative decoding with exact verification + built-in **Pixtral/Mistral-5 Vision** (on by default; pass `--no-vision` or `NEMO_VISION=0` to disable) on a single NVIDIA DGX Spark GB10 (240 GB/s):
+240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² activation-sparse column-major routed expert W2 (`531 GB/s` effective) + fused MTP speculative decoding with exact verification, cost-aware drafting and prompt lookup + built-in **Pixtral/Mistral-5 Vision** (on by default; pass `--no-vision` or `NEMO_VISION=0` to disable) on a single NVIDIA DGX Spark GB10 (240 GB/s):
 
-| Metric (Single DGX Spark GB10, `T=1.0`) | 8-bit Trunk | Previous NVFP4 | **Current (`main`)** |
-|---|---:|---:|---:|
-| **Prose (4-prompt, seed 7)** | 50.4 tok/s | 58.0 tok/s | **79.5 tok/s** |
-| **Prose (single stream)** | — | 59.6 tok/s | **84.6 tok/s** *(86.4 greedy)* |
-| **Code (single stream)** | 57.5 tok/s | 73.4 tok/s | **104.3 tok/s** *(101.2 greedy)* |
-| **Math (single stream)** | 74.9 tok/s | 88.4 tok/s | **130.4 tok/s** *(120.8 greedy)* |
-| **4-Stream Aggregate** | — | 90.2 tok/s | **131.4 tok/s** *(158.3 greedy)* |
-| **Prefill (8K prompt)** | — | 1,561 tok/s | **3,430 tok/s** *(2.2×)* |
-| **Prefill (32K prompt)** | — | 1,203 tok/s | **3,304 tok/s** *(2.7×)* |
-| **GSM8K-200** | 194/200 | 195/200 | **195/200 (97.5%)** |
-| **Decode-path loss (`mix1500`)** | 2.01527 | 2.02386 | **2.02229** |
+| Metric (Single DGX Spark GB10) | Previous `main` | **Current (`main`)** |
+|---|---:|---:|
+| **Prose, 1 stream** (`T=1.0` / greedy) | 81.8 / 85.1 tok/s | **89.6 / 93.8 tok/s** |
+| **Code, 1 stream** | 92.2 / 98.6 tok/s | **105.4 / 109.8 tok/s** |
+| **Math, 1 stream** | 121.6 / 124.1 tok/s | **118.9 / 124.6 tok/s** |
+| **Edit, 1 stream** | 113.0 / 118.3 tok/s | **118.2 / 129.0 tok/s** |
+| **4 mixed streams, aggregate** | 134.5 / 143.7 tok/s | **163.9 / 166.5 tok/s** |
+| **4 prose streams, aggregate** | 132.3 / 137.0 tok/s | **167.7 / 172.9 tok/s** |
+| **Prefill, served (0.8K / 6.4K prompt)** | 2,672 / 3,372 tok/s | **3,193 / 4,378 tok/s** |
+| **Prefill, served (28K / 48K prompt)** | 3,316 / 3,242 tok/s | **4,132 / 3,990 tok/s** |
+| **GSM8K-200** | 195/200 | **194/200 (97.0%)** |
+| **Decode-path loss (`mix1500`)** | 2.02229 | **2.02229** |
 
-Decode rows were measured on 2026-12-19; the "Previous" prefill values are `main` before the 2026-12-21 prefill rewrite. Details and a same-day comparison: [model README](models/nemochonk-nano-95b/README.md).
+Both builds were measured on 2026-12-22 and averaged over two alternating rounds with several prompts per task (the 48K prompt and GSM8K: one run each). Earlier versions of this table used one prompt per task; on those, code and math came out higher than on average. Details: [model README](models/nemochonk-nano-95b/README.md).
 
 ### NemoChonk Flash 422B-A24B ([`models/nemochonk-flash-422b/`](models/nemochonk-flash-422b/README.md))
 

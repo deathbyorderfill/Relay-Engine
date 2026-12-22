@@ -65,11 +65,27 @@ fn dists(m: &Nemo, first: usize, cuts: &[Option<f32>]) -> R<Vec<Vec<(u32, f32)>>
 struct Seq {
     job: Job, t0: Instant, slot: usize, fed: usize, gen: usize, rng: Rng, t_first: Option<Instant>, cached: usize,
     /// sampled, already sent, not yet run through the backbone; `drafts` are the MTP guesses for the tokens after it
-    next: Option<u32>, drafts: Vec<u32>,
+    next: Option<u32>, drafts: Vec<u32>, dprob: Vec<f32>, out: Vec<u32>, used_id: u64, look: Lookup,
     /// resumed exactly at the slot's checkpoint: its last hidden state is row 0 of the backbone output until sampled
     at_ck: bool, rounds: u64, drafted: u64, accepted: u64,
     /// optional encoded image embeddings `[N_img_tokens, 3072]` BF16 on GPU and their `[IMG]` prompt positions
     img_embs: Option<DBuf>, img_pos: Vec<usize>,
+}
+/// prompt lookup: where the last three tokens occurred before in this request (prompt + output)
+#[derive(Default)]
+struct Lookup { ctx: Vec<u32>, idx: std::collections::HashMap<[u32; 3], u32>, done: usize }
+impl Lookup {
+    /// (length of the match that ends at the last token, up to `max` tokens that followed it last time)
+    fn find(&mut self, max: usize) -> Option<(usize, &[u32])> {
+        let n = self.ctx.len();
+        for i in self.done.max(3)..n { self.idx.insert([self.ctx[i - 3], self.ctx[i - 2], self.ctx[i - 1]], i as u32); }     // the current end is not a source
+        self.done = self.done.max(n);
+        if n < 4 { return None; }
+        let j = *self.idx.get(&[self.ctx[n - 3], self.ctx[n - 2], self.ctx[n - 1]])? as usize;
+        let mut l = 3;
+        while l < 16 && j > l && self.ctx[j - l - 1] == self.ctx[n - l - 1] { l += 1; }
+        Some((l, &self.ctx[j..n.min(j + max)]))
+    }
 }
 /// what a slot's checkpoint (the state at the end of its last prompt) holds
 #[derive(Default)]
@@ -81,10 +97,10 @@ impl NemoEngine {
         let (rtx, rrx) = channel::<Result<(), String>>();
         let dir = dir.to_string();
         std::thread::spawn(move || {
-            let (nslot, maxpos, mmax) = (env_usize("NEMO_SLOTS", 4), env_usize("NEMO_MAXPOS", 131072), env_usize("NEMO_MMAX", 4096));
-            let m = match Nemo::load(&dir, nslot, maxpos, mmax) { Ok(m) => m, Err(e) => { let _ = rtx.send(Err(e.to_string())); return; } };
+            let (nslot, maxpos, mmax) = (env_usize("NEMO_SLOTS", 4), env_usize("NEMO_MAXPOS", 131072), env_usize("NEMO_MMAX", 8192));
+            let mut m = match Nemo::load(&dir, nslot, maxpos, mmax) { Ok(m) => m, Err(e) => { let _ = rtx.send(Err(e.to_string())); return; } };
             let _ = rtx.send(Ok(()));
-            if let Err(e) = run(m, rx) { eprintln!("nemo: engine loop died: {e}"); std::process::exit(1); }
+            if let Err(e) = run(&mut m, rx) { eprintln!("nemo: engine loop died: {e}"); std::process::exit(1); }
         });
         rrx.recv().map_err(|e| e.to_string())??;
         Ok(NemoEngine { tx: Mutex::new(tx) })
@@ -110,7 +126,18 @@ impl Engine for NemoEngine {
     }
 }
 
+/// NEMO_DLOG=<file>: record the drafter for offline policy replay. Every pass verifies one row, so each output position gets a
+/// full draft chain; lines `d <seq> <position> <token>:<probability> ..` and, at the end, `t <seq> <temperature> <prompt len> <tokens>`.
+fn dlog() -> Option<&'static Mutex<std::fs::File>> {
+    static V: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("NEMO_DLOG").ok().and_then(|f| std::fs::OpenOptions::new().create(true).append(true).open(f).ok()).map(Mutex::new)).as_ref()
+}
 fn finish(s: Seq, hist: &mut [Hist]) {
+    if let Some(f) = dlog() {
+        use std::io::Write;
+        let j = |v: &[u32]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(f.lock().unwrap(), "t {} {} {} {} {}", s.used_id, s.job.r.temperature, s.job.r.prompt.len(), j(&s.job.r.prompt), j(&s.out));
+    }
     hist[s.slot].busy = false;
     let now = Instant::now();
     let tf = s.t_first.unwrap_or(now);
@@ -121,31 +148,70 @@ fn finish(s: Seq, hist: &mut [Hist]) {
 fn send(s: &mut Seq, t: u32) -> bool {
     if s.t_first.is_none() { s.t_first = Some(Instant::now()); }
     s.gen += 1;
+    if dlog().is_some() { s.out.push(t); }
+    if s.look.ctx.is_empty() { s.look.ctx = s.job.r.prompt.clone(); }
+    s.look.ctx.push(t);
     let _ = s.job.out.send(Ev::Tok(t));
     !(s.job.r.stop_ids.contains(&t) || s.gen >= s.job.r.max_tokens)
 }
 fn draw(s: &mut Seq, c: &[(u32, f32)]) -> u32 { let r = &s.job.r; sample(c, r.temperature, r.top_p, r.top_k, r.min_p, &mut s.rng) }
 
+/// Which drafts are worth verifying. One more row costs a pass about ROW_MS, one more draft step STEP_MS; a token is worth the
+/// time the engine spends per token (a fixed estimate from the number of decoding sequences, so drafting never depends on
+/// timing). A draft is kept while the probability that it and all before it are right pays for its row.
+/// The probabilities are calibrated on 13,306 positions of 48 answers (work of 2026-12-22, same fit on both halves).
+const ROW_MS: f32 = 2.0; const STEP_MS: f32 = 0.75;
+fn pay(ns: usize) -> f32 { 1.1 * ROW_MS * 1.95 * ns as f32 / (13.6 + 4.8 * ns as f32) }
+/// probability that a draft of MTP confidence `p` is right
+fn calib(p: f32) -> f32 { let p = p.clamp(1e-4, 1.0 - 1e-4); 1.0 / (1.0 + (-(0.633 * (p / (1.0 - p)).ln() - 0.702)).exp()) }
+/// probability that a looked-up token is right: match length, whether its first token is also the MTP head's first guess, depth
+fn look_p(l: usize, agree: bool, d: usize) -> f32 {
+    let c = match l { 0..=3 => 0, 4 => 1, 5..=7 => 2, 8..=15 => 3, _ => 4 };
+    let t = match (agree, d) { (true, 0) => [0.92, 0.94, 0.97, 0.98, 0.99], (true, _) => [0.70, 0.83, 0.83, 0.86, 0.98], (false, 0) => [0.11, 0.14, 0.32, 0.43, 0.72], (false, _) => [0.67, 0.79, 0.85, 0.80, 0.97] };
+    t[c]
+}
+/// what the next draft step is expected to add to the probability of the chain
+const NEXT_P: f32 = 0.65;
+
+/// which draft table fits the live sequences: whether the frequent tokens cover their last 64 tokens at least as well as the first ids
+fn use_frequent(m: &Nemo, seqs: &[Seq], live: &[usize]) -> bool {
+    let (mut f, mut g) = (0usize, 0usize);
+    for &i in live { let c = &seqs[i].look.ctx; for &t in &c[c.len().saturating_sub(64)..] { f += m.frequent[t as usize] as usize; g += ((t as usize) < m.draft_vocab) as usize; } }
+    f >= g
+}
 /// MTP draft chain for `live` sequences: step 0 runs `rows0` (from backbone `hfin` at `src0`), which may include
 /// catch-up positions before each sequence's latest position at `pick0[k]`. Subsequent steps chain from `b.hm`.
 fn draft_chain(m: &mut Nemo, seqs: &mut [Seq], rows0: Vec<Row>, src0: Vec<usize>, live0: Vec<usize>, pick0: Vec<usize>) -> R<()> {
     if !m.has_mtp() || live0.is_empty() { return Ok(()); }
-    for &i in &live0 { seqs[i].drafts.clear(); }
-    let conf = draft_conf();
+    for &i in &live0 { seqs[i].drafts.clear(); seqs[i].dprob.clear(); }
+    let rule = draft_rule();
+    let (conf, thr) = (draft_conf(), pay(live0.len()));
     let dmax = draft_max();
     let (mut rows, mut src, mut live, mut pick) = (rows0, src0, live0, pick0);
     let mut cum: Vec<f32> = vec![1.0; live.len()];
+    let freq = use_frequent(m, seqs, &live);
     for step in 0..dmax {
         m.mtp_ex(&rows, step > 0, &src, false)?;
-        let d = m.draft_tokens_at(&pick)?;
+        let d = m.draft_tokens_at(&pick, freq)?;
         let (mut nrows, mut nsrc, mut nlive, mut ncum) = (vec![], vec![], vec![], vec![]);
         for (k, &i) in live.iter().enumerate() {
-            let c = cum[k] * d[k].1;
-            if c < conf { continue; }
-            seqs[i].drafts.push(d[k].0);
+            if rule && step == 0 {
+                // text that repeats: copy what followed last time when that is worth more than the MTP chain
+                let s = &mut seqs[i];
+                if let Some((l, cn)) = s.look.find(SNAP) {
+                    let agree = !cn.is_empty() && cn[0] == d[k].0;
+                    let (mut c, mut n, mut e) = (1f32, 0usize, 0f32);
+                    for q in 0..cn.len() { c *= look_p(l, agree, q); if c < thr { break; } n += 1; e += c; }
+                    let em = calib(d[k].1) * (1.0 + NEXT_P + NEXT_P * NEXT_P);
+                    if n > 0 && e - thr * n as f32 > em - thr * (3.0 + 2.0 * STEP_MS / ROW_MS) { s.drafts = cn[..n].to_vec(); continue; }
+                }
+            }
+            let c = cum[k] * if rule { calib(d[k].1) } else { d[k].1 };
+            if c < if rule { thr } else { conf } { continue; }
+            seqs[i].drafts.push(d[k].0); seqs[i].dprob.push(d[k].1);
             let r = rows[pick[k]];
             // another step only while the drafted position stays inside the context
-            if step + 1 < dmax && r.pos + 2 + 1 < m.maxpos {
+            if step + 1 < dmax && r.pos + 2 + 1 < m.maxpos && !(rule && c * NEXT_P < thr * (1.0 + STEP_MS / ROW_MS)) {
                 nrows.push(Row { slot: r.slot, tok: d[k].0, pos: r.pos + 1 });
                 nsrc.push(pick[k]); nlive.push(i); ncum.push(c);
             }
@@ -169,7 +235,9 @@ fn draft(m: &mut Nemo, seqs: &mut [Seq], who: &[(usize, usize)]) -> R<()> {
 }
 
 /// NEMO_DRAFT_MAX: longest MTP draft chain (<= SNAP)
-fn draft_max() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| env_usize("NEMO_DRAFT_MAX", 3).clamp(1, SNAP)) }
+fn draft_max() -> usize { static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *V.get_or_init(|| env_usize("NEMO_DRAFT_MAX", if draft_rule() { 5 } else { 3 }).clamp(1, SNAP)) }
+/// NEMO_DRAFT_RULE (default on): calibrated, cost-aware drafting with prompt lookup; 0, or setting NEMO_DRAFT_CONF, = the fixed threshold
+fn draft_rule() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| env_usize("NEMO_DRAFT_RULE", 1) != 0 && std::env::var("NEMO_DRAFT_CONF").is_err()) }
 /// NEMO_DRAFT_CONF: minimum cumulative draft probability for a draft token to be verified (0 = always draft all)
 fn draft_conf() -> f32 { static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new(); *V.get_or_init(|| std::env::var("NEMO_DRAFT_CONF").ok().and_then(|x| x.parse().ok()).unwrap_or(0.30)) }
 
@@ -190,7 +258,7 @@ fn rtime(rows: usize, t: [f64; 5]) {
 
 fn common_prefix(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
 
-fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
+fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
     let nslot = m.slots.len();
     let mut hist: Vec<Hist> = (0..nslot).map(|_| Hist::default()).collect();
     let mut seqs: Vec<Seq> = vec![];
@@ -243,7 +311,7 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
             if n == 0 { m.reset_slot(si)?; h.ck.clear(); } else { m.restore(si)?; }
             clock += 1; h.busy = true; h.salt = j.r.salt; h.used = clock;
             let seed = j.r.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ clock.wrapping_mul(0x9E3779B97F4A7C15));
-            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![],
+            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![], dprob: vec![], out: vec![], used_id: clock, look: Lookup::default(),
                 at_ck: n > 0, rounds: 0, drafted: 0, accepted: 0, img_embs, img_pos });
         }
         if seqs.is_empty() { continue; }
@@ -329,10 +397,15 @@ fn run(mut m: Nemo, rx: Receiver<Job>) -> R<()> {
         } else if !dec.is_empty() {
             // verify: per sequence the sampled token followed by its drafts
             let (mut rows, mut first, mut width) = (vec![], vec![], vec![]);
-            for &i in &dec {
+            for (g, &i) in dec.iter().enumerate() {
                 let s = &seqs[i];
                 let len = m.slots[s.slot].len;
-                let w = (1 + s.drafts.len()).min(m.maxpos - len).min(SNAP + 1);
+                let mut w = (1 + s.drafts.len()).min(m.maxpos - len).min(SNAP + 1).min(m.lmax - rows.len() - (dec.len() - g - 1));   // leave a row for each later sequence
+                if let Some(f) = dlog() {
+                    use std::io::Write;
+                    let _ = writeln!(f.lock().unwrap(), "d {} {} {}", s.used_id, s.out.len(), s.drafts.iter().zip(&s.dprob).map(|(t, p)| format!("{t}:{p:.5}")).collect::<Vec<_>>().join(" "));
+                    w = 1;
+                }
                 first.push(rows.len()); width.push(w);
                 for k in 0..w { rows.push(Row { slot: s.slot, tok: if k == 0 { s.next.unwrap() } else { s.drafts[k - 1] }, pos: len + k }); }
             }

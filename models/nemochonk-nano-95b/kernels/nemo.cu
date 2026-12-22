@@ -102,14 +102,13 @@ extern "C" __global__ void nm_add(const bf16* __restrict__ A, int lda, const bf1
 }
 
 // ---------------------------------------------------------------- FP8 snapping (values stay bf16: e4m3 * 2^k is exact in bf16)
-// rows: per group of `grp` features, scale = pow2_ceil(amax * (1/448)) (rule 0) or pow2_ceil(amax / 448) (rule 1). in place.
+// rows: per group of `grp` features, scale = pow2_ceil(amax * (1/448)) (rule 0) or pow2_ceil(amax / 448) (rule 1). in place (nm_q8), or from X to Y (nm_q8o).
 // grid m, block 256
-extern "C" __global__ void nm_q8(bf16* __restrict__ X, int ldx, int k, int grp, int rule) { PDL_ENTRY
+__device__ __forceinline__ void q8_row(const bf16* x, bf16* y, int k, int grp, int rule) {
     // one warp per group (grp a multiple of 32, <= 128): coalesced, max by shuffles (order-free, so bit-identical)
-    bf16* x = X + (size_t)blockIdx.x * ldx;
     const int lane = threadIdx.x & 31, nw = blockDim.x >> 5, per = grp >> 5;
     for (int g = threadIdx.x >> 5; g < k / grp; g += nw) {
-        bf16* p = x + g * grp; float v[4]; float am = 0.f;
+        const bf16* p = x + g * grp; bf16* o_ = y + g * grp; float v[4]; float am = 0.f;
 #pragma unroll
         for (int j = 0; j < 4; j++) if (j < per) { v[j] = B2F(p[lane + 32 * j]); am = fmaxf(am, fabsf(v[j])); }
 #pragma unroll
@@ -117,9 +116,11 @@ extern "C" __global__ void nm_q8(bf16* __restrict__ X, int ldx, int k, int grp, 
         const float s = pow2_ceil(rule ? am / 448.0f : am * (1.0f / 448.0f));
         const float inv = s == 0.f ? 0.f : 1.0f / s;
 #pragma unroll
-        for (int j = 0; j < 4; j++) if (j < per) p[lane + 32 * j] = F2B(e4m3_snap(v[j] * inv) * s);
+        for (int j = 0; j < 4; j++) if (j < per) o_[lane + 32 * j] = F2B(e4m3_snap(v[j] * inv) * s);
     }
 }
+extern "C" __global__ void nm_q8(bf16* __restrict__ X, int ldx, int k, int grp, int rule) { PDL_ENTRY bf16* x = X + (size_t)blockIdx.x * ldx; q8_row(x, x, k, grp, rule); }
+extern "C" __global__ void nm_q8o(const bf16* __restrict__ X, bf16* __restrict__ Y, int ldx, int k, int grp, int rule) { PDL_ENTRY q8_row(X + (size_t)blockIdx.x * ldx, Y + (size_t)blockIdx.x * ldx, k, grp, rule); }
 // weights: W[r][c] = e4m3(W / qs[r][c/32]) * qs.  grid n, block 256. in place.
 extern "C" __global__ void nm_q8w(bf16* __restrict__ W, const float* __restrict__ QS, int k) { PDL_ENTRY
     bf16* w = W + (size_t)blockIdx.x * k; const float* qs = QS + (size_t)blockIdx.x * (k / 32);

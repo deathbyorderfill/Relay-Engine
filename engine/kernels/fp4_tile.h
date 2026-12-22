@@ -27,12 +27,14 @@ constexpr int EXS = 272;                        // bytes per token row in shared
 // token tiles across all weight tiles before the next 8, so the activations stay in L2.
 // grid (ceil(M/128), ceil(N/128)), block 256
 constexpr int T4_W = 128 * 80, T4_X = 128 * EXS, T4_ST = T4_W + T4_X, FP_T4_SM = 2 * T4_ST;
-// four codes (16 bits) of one scale group -> bf16 pairs; hi / lo = the byte tables of the 8 magnitudes
-__device__ __forceinline__ uint2 dec4(uint32_t c, uint2 hi, uint2 lo) {
-    const uint32_t ix = c & 0x7777u;
-    uint32_t h = __byte_perm(hi.x, hi.y, ix); const uint32_t l = __byte_perm(lo.x, lo.y, ix);
-    h |= ((c & 0x8u) << 4) | ((c & 0x80u) << 8) | ((c & 0x800u) << 12) | ((c & 0x8000u) << 16);
-    return make_uint2(__byte_perm(l, h, 0x5140), __byte_perm(l, h, 0x7362));
+// An E2M1 code placed at bit 6 of a bf16 word reads as value * 2^-126 (subnormals included), so one packed multiply with scale * 2^116
+// unpacks and scales two weights exactly (at most 7 significant bits); the caller's output scale takes the remaining 2^10.
+__device__ __forceinline__ __nv_bfloat162 fp4_scale(uint8_t b) { const float s = e4m3f(b) * 0x1p116f; return __floats2bfloat162_rn(s, s); }
+__device__ __forceinline__ uint2 fp4_dec4(uint32_t c, __nv_bfloat162 s) {       // bits 0..15 = codes 0..3 -> bf16 pairs (0,1) (2,3)
+    const uint32_t x = ((c & 0xFu) << 6) | ((c & 0xF0u) << 18), y = ((c & 0xF00u) >> 2) | ((c & 0xF000u) << 10);
+    const uint32_t u = (x & 0x01C001C0u) | ((x & 0x02000200u) << 6), v = (y & 0x01C001C0u) | ((y & 0x02000200u) << 6);
+    const __nv_bfloat162 p = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&u), s), q = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&v), s);
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&p), *reinterpret_cast<const uint32_t*>(&q));
 }
 __device__ __forceinline__ void fp4_tile_gemm(uint8_t* sm, const uint8_t* W, const uint8_t* S, float gs, const bf16* X, int ldx, bf16* Y, int ldy, int N, int K, int M) {
     const int MB = gridDim.x, NB = gridDim.y, bid = blockIdx.x + blockIdx.y * MB, grp = bid / (8 * NB), fm = grp * 8, gm = min(8, MB - fm), rem = bid - grp * 8 * NB;
@@ -56,6 +58,7 @@ __device__ __forceinline__ void fp4_tile_gemm(uint8_t* sm, const uint8_t* W, con
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
+    gs *= 1024.0f;                                          // see fp4_dec4
     float acc[2][8][4];
 #pragma unroll
     for (int w = 0; w < 2; w++)
@@ -76,13 +79,9 @@ __device__ __forceinline__ void fp4_tile_gemm(uint8_t* sm, const uint8_t* W, con
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     const uint8_t* pr = b + (wr * 32 + w * 16 + g + 8 * h) * 80;
-                    const float sc = e4m3f(pr[64 + p * 4 + t]);             // one scale per 16 columns = per lane
-                    const uint32_t v1 = __float_as_uint(0.5f * sc), v2 = __float_as_uint(sc), v3 = __float_as_uint(1.5f * sc), v4 = __float_as_uint(2.0f * sc);
-                    const uint32_t v5 = __float_as_uint(3.0f * sc), v6 = __float_as_uint(4.0f * sc), v7 = __float_as_uint(6.0f * sc);
-                    const uint32_t p01 = v1 & 0xFFFF0000u, p23 = __byte_perm(v2, v3, 0x7632), p45 = __byte_perm(v4, v5, 0x7632), p67 = __byte_perm(v6, v7, 0x7632);
-                    const uint2 lo = make_uint2(__byte_perm(p01, p23, 0x6420), __byte_perm(p45, p67, 0x6420)), hi = make_uint2(__byte_perm(p01, p23, 0x7531), __byte_perm(p45, p67, 0x7531));
+                    const __nv_bfloat162 sc = fp4_scale(pr[64 + p * 4 + t]);  // one scale per 16 columns = per lane
                     const uint2 cw = *reinterpret_cast<const uint2*>(pr + p * 32 + t * 8);
-                    a[w][h][0] = dec4(cw.x, hi, lo); a[w][h][1] = dec4(cw.x >> 16, hi, lo); a[w][h][2] = dec4(cw.y, hi, lo); a[w][h][3] = dec4(cw.y >> 16, hi, lo);
+                    a[w][h][0] = fp4_dec4(cw.x, sc); a[w][h][1] = fp4_dec4(cw.x >> 16, sc); a[w][h][2] = fp4_dec4(cw.y, sc); a[w][h][3] = fp4_dec4(cw.y >> 16, sc);
                 }
 #pragma unroll
             for (int q = 0; q < 2; q++) {
@@ -100,7 +99,7 @@ __device__ __forceinline__ void fp4_tile_gemm(uint8_t* sm, const uint8_t* W, con
         }
         __syncthreads();
     }
-    bf16* y = reinterpret_cast<bf16*>(sm);                  // [token][128]
+    bf16* y = reinterpret_cast<bf16*>(sm);                  // [token][128 + 8]
 #pragma unroll
     for (int w = 0; w < 2; w++)
 #pragma unroll
@@ -108,8 +107,8 @@ __device__ __forceinline__ void fp4_tile_gemm(uint8_t* sm, const uint8_t* W, con
 #pragma unroll
             for (int h = 0; h < 2; h++)
 #pragma unroll
-                for (int j = 0; j < 2; j++) y[(wc * 64 + c * 8 + 2 * t + j) * 128 + wr * 32 + w * 16 + g + 8 * h] = F2B(acc[w][c][2 * h + j] * gs);
+                for (int j = 0; j < 2; j++) y[(wc * 64 + c * 8 + 2 * t + j) * (EXS / 2) + wr * 32 + w * 16 + g + 8 * h] = F2B(acc[w][c][2 * h + j] * gs);
     __syncthreads();
-    for (int i = tid; i < ntok * 16; i += 256) if ((i & 15) * 8 < nr) *reinterpret_cast<uint4*>(Y + (size_t)(m0 + (i >> 4)) * ldy + n0 + (i & 15) * 8) = reinterpret_cast<const uint4*>(y)[i];
+    for (int i = tid; i < ntok * 16; i += 256) if ((i & 15) * 8 < nr) *reinterpret_cast<uint4*>(Y + (size_t)(m0 + (i >> 4)) * ldy + n0 + (i & 15) * 8) = reinterpret_cast<const uint4*>(y)[(i >> 4) * (EXS / 16) + (i & 15)];
 }
 

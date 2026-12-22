@@ -10,7 +10,8 @@ Serve: `scripts/serve.sh [addr] [--no-vision]` (OpenAI-compatible; default `127.
 | `src/nemo.rs`, `kernels/nemo.cu` | forward pass: 40 blocks (32 GDP, 8 sparse attention), 3 wide residual streams, shortcut MoE, MTP head |
 | `src/nemo_vision.rs`, `kernels/nemo_vision.cu` | Pixtral 30-layer ViT encoder (axial 2D RoPE, O(1)-memory bidirectional FlashAttention, 2×2 patch merger, GELU-tanh adapter) |
 | `kernels/nemo_pf.cu` | prefill kernels for passes of 32 rows or more: experts on the FP8 tensor cores, convolution + recurrence, top-2048 attention (`NEMO_PF=0` = the older path) |
-| `src/nemo_engine.rs` | serving: slots, prefix reuse, MTP speculative decoding with exact verification, sampling with min_p |
+| `src/nemo_engine.rs` | serving: slots, prefix reuse, MTP speculative decoding with exact verification, cost-aware draft length, prompt lookup, sampling with min_p |
+| `draft_vocab.bin` | the 49,152 most frequent token ids (u32, falling frequency); drafts are picked among the first 32,768 of them, or among token ids below 49,152 when those fit a request's recent text better (other languages) |
 | `src/mistral/` | Tekken tokenizer, chat renderer, output parser (reasoning / tool calls), HTTP endpoints |
 | `spec/` | the model's maths, written from Mistral's reference implementation |
 | `reference/` | numpy reference forward pass (ground truth for kernel changes; `cmp.py` compares block by block) |
@@ -21,14 +22,40 @@ Tests: `relay nemo-selftest`, `relay mistral-test <weights> tok_check/vectors.js
 Profiling: `NEMO_KPROF=1 relay nemo-bench <weights>` (GPU time per kernel); `NEMO_KPROF=1 relay nemo-pfbench <weights> <ids> [chunk] [lengths]` for prefill;
 `relay nemo-pfcheck <weights> <ids> <chunk> <NEMO_PF bits>[:chunk],...` compares the loss and output hash of several prefill settings.
 
-The server reads prompts in chunks of `NEMO_MMAX` (4096) rows, or `NEMO_SHARED_CHUNK` (1024) while other sequences are decoding.
+The server reads prompts in chunks of `NEMO_MMAX` (8192) rows, or `NEMO_SHARED_CHUNK` (1024) while other sequences are decoding.
+`NEMO_MMAX=4096` saves 1.4 GB and halves the longest pause for a request that arrives during another prompt (about 1 s instead of 2 s), for about 6% slower long prompts.
 
-Status (2026-12-19, single DGX Spark GB10, 240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² sparse W2):
-- Single stream (`T=1.0`): **79.5 tok/s** 4-prompt prose, **84.6 tok/s** single prose, **104.3 tok/s** code, **130.4 tok/s** math (**86.4 / 101.2 / 120.8 tok/s** greedy).
-- 4-stream aggregate: **131.4 tok/s** (`T=1.0`), **158.3 tok/s** (greedy).
-- Quality: **GSM8K-200 195/200 (97.5%)** at **143.6 tok/s** aggregate; `mix1500` decode-path NLL **2.02229** (uncensored, better than 2.02386 baseline); `nemo-selftest` 16/16 + verify accept 1..4 bit-identical; `mistral-test` 98/98; byte-identical deterministic `NEMO_SCORE_CHUNK=4` scoring.
+Reproducibility: a request that runs alone gives bit-identical results however its tokens are split into decode passes. When two or more requests
+share a decode pass of 5 to 31 rows, a faster multiply is used that rounds differently, so their results can depend on the other traffic.
+`NEMO_G4=0` turns that off (4 mixed streams are then about 7% slower).
 
-Prefill rewrite (2026-12-21), through the server, before and after on the same day, weights and settings:
+Status (2026-12-22, single DGX Spark GB10, 240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² sparse W2). Through the server, previous `main` and
+this version alternating, two rounds, averaged; several prompts per task:
+
+| | Previous | **Current** |
+|---|---:|---:|
+| Prefill, 239 / 767 tokens | 1,342 / 2,672 tok/s | **1,697 / 3,193 tok/s** |
+| Prefill, 3.3K / 6.4K tokens | 3,409 / 3,372 tok/s | **4,237 / 4,378 tok/s** |
+| Prefill, 27.6K / 47.7K tokens | 3,316 / 3,242 tok/s | **4,132 / 3,990 tok/s** |
+| Prose (8 prompts), `T=1.0` / greedy | 81.8 / 85.1 tok/s | **89.6 / 93.8 tok/s** |
+| Code, `T=1.0` / greedy | 92.2 / 98.6 tok/s | **105.4 / 109.8 tok/s** |
+| Math, `T=1.0` / greedy | 121.6 / 124.1 tok/s | **118.9 / 124.6 tok/s** |
+| Edit, `T=1.0` / greedy | 113.0 / 118.3 tok/s | **118.2 / 129.0 tok/s** |
+| 4 mixed streams, `T=1.0` / greedy | 134.5 / 143.7 tok/s | **163.9 / 166.5 tok/s** |
+| 4 prose streams, `T=1.0` / greedy | 132.3 / 137.0 tok/s | **167.7 / 172.9 tok/s** |
+| German / French / Chinese / Russian / Japanese, greedy | 83.0 / 81.3 / 80.2 / 79.9 / 87.3 tok/s | **86.3 / 87.2 / 86.9 / 82.2 / 92.6 tok/s** |
+| GSM8K-200 | 195/200 | 194/200 |
+| Decode-path loss (`mix1500`) | 2.02229 | 2.02229 |
+
+Runs at `T=1.0` vary by several percent, so the math difference there is noise. The 47.7K prompt and GSM8K were run once. `nemo-selftest` 16/16 and
+verify accept 1..4 bit-identical, `mistral-test` 98/98, two `NEMO_SCORE_CHUNK=4` scoring runs byte-identical, prompt results bit-identical for passes
+of 512 to 8192 rows.
+
+What changed: a faster NVFP4 unpack in the prompt multiply, shared-memory layouts without bank conflicts, expert weight columns that no token of a tile
+uses are not read, 8192-row prompt passes, draft length chosen from calibrated confidence and measured cost, prompt lookup, and drafts from a
+table of frequent tokens.
+
+History: the prefill rewrite of 2026-12-21, through the server, before and after on the same day, weights and settings:
 
 | | Before | **After** |
 |---|---:|---:|
@@ -42,7 +69,6 @@ Prefill rewrite (2026-12-21), through the server, before and after on the same d
 | 4 streams, `T=1.0` / greedy | 133.8 / 142.3 tok/s | 131.2 / 142.7 tok/s |
 | GSM8K-200 | 195/200 | 195/200 |
 
-Decode kernels are unchanged (time per round within 0.3%); the decode differences come from different sampled text. Three prompts per task
-here, so the values differ from the single-prompt `tp.py` figures above. Large passes now give bit-identical results for the chunk sizes tested
+Decode kernels are unchanged (time per round within 0.3%); the decode differences come from different sampled text. Three prompts per task. Large passes now give bit-identical results for the chunk sizes tested
 (300 to 4096 rows). The rewrite also fixes a race: a pass could start before a small host upload had reached the GPU, which made
 some prefill runs differ slightly.
