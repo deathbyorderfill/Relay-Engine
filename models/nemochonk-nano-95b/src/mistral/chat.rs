@@ -200,8 +200,6 @@ pub struct Prompt {
     pub open_think: bool,
     /// Preprocessed images in prompt order, matching `[IMG]` spans in `ids`.
     pub images: Vec<ImageInput>,
-    /// Combined FNV-1a hash of all images in this prompt (0 when text-only), mixed into prefix-cache salt.
-    pub img_salt: u64,
 }
 
 /// Render an OpenAI-style chat request body (`messages`, `tools`, `tool_choice`, `reasoning_effort`,
@@ -221,7 +219,6 @@ pub fn render(tok: &Tekken, body: &Json) -> Result<Prompt, String> {
     };
     let mut ids = vec![c.bos];
     let mut images: Vec<ImageInput> = vec![];
-    let mut img_salt = 0u64;
     let (mut first_user, mut open_think) = (true, false);
     let wrap = |ids: &mut Vec<u32>, open: u32, text: &str, close: u32| { ids.push(open); tok.encode_into(text, ids); ids.push(close); };
     for m in &msgs {
@@ -243,7 +240,6 @@ pub fn render(tok: &Tekken, body: &Json) -> Result<Prompt, String> {
                                 for _ in 0..wm { ids.push(c.img); }
                                 ids.push(if r + 1 < hm { c.img_break } else { c.img_end });
                             }
-                            img_salt = (img_salt ^ im.hash).wrapping_mul(0x100000001b3).max(1);
                             images.push(im.clone());
                         }
                         Part::Think { .. } => {}
@@ -268,5 +264,5 @@ pub fn render(tok: &Tekken, body: &Json) -> Result<Prompt, String> {
             }
         }
     }
-    Ok(Prompt { ids, effort, open_think, images, img_salt })
+    Ok(Prompt { ids, effort, open_think, images })
 }

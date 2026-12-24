@@ -66,9 +66,11 @@ struct Seq {
     job: Job, t0: Instant, slot: usize, fed: usize, gen: usize, rng: Rng, t_first: Option<Instant>, cached: usize,
     /// sampled, already sent, not yet run through the backbone; `drafts` are the MTP guesses for the tokens after it
     next: Option<u32>, drafts: Vec<u32>, dprob: Vec<f32>, out: Vec<u32>, used_id: u64, look: Lookup,
-    /// resumed exactly at the slot's checkpoint: its last hidden state is row 0 of the backbone output until sampled
+    /// the prompt's `keys`, and where to put an extra save point while reading it (0 = nowhere)
+    key: Vec<u64>, cut: usize,
+    /// resumed exactly at a save point: its last hidden state is row 0 of the backbone output until sampled
     at_ck: bool, rounds: u64, drafted: u64, accepted: u64,
-    /// optional encoded image embeddings `[N_img_tokens, 3072]` BF16 on GPU and their `[IMG]` prompt positions
+    /// embeddings `[N_img_tokens, 3072]` BF16 on GPU of the pictures still to be read, and their `[IMG]` prompt positions
     img_embs: Option<DBuf>, img_pos: Vec<usize>,
 }
 /// prompt lookup: where the last three tokens occurred before in this request (prompt + output)
@@ -87,9 +89,43 @@ impl Lookup {
         Some((l, &self.ctx[j..n.min(j + max)]))
     }
 }
-/// what a slot's checkpoint (the state at the end of its last prompt) holds
+/// what a slot has read: one key per prompt token (`keys`), as far as its save points reach or further
 #[derive(Default)]
-struct Hist { ck: Vec<u32>, busy: bool, salt: u64, used: u64 }
+struct Hist { key: Vec<u64>, busy: bool, salt: u64, used: u64 }
+
+const IMG: u32 = 10;
+/// One key per prompt token to compare prompts by: the token, or for an `[IMG]` token the picture it belongs to. So two
+/// prompts are the same up to where a picture differs, and a picture added later changes nothing before it.
+fn keys(prompt: &[u32], images: &[(u64, usize)]) -> Vec<u64> {
+    let mut im = images.iter().flat_map(|&(hash, n)| std::iter::repeat(hash | 1 << 63).take(n));
+    prompt.iter().map(|&t| if t == IMG { im.next().unwrap_or(t as u64) } else { t as u64 }).collect()
+}
+/// Embeddings a picture has in the prompt.
+fn img_len(im: &crate::server::ImageInput) -> usize { (im.hp / 2) * (im.wp / 2) }
+
+/// Where a prompt goes: slot `to`, going on from `n` tokens that slot `from` has a save point for (0 = from the start).
+/// `cut`: where the prompt leaves what some slot has read, if that is well past `n`: worth a save point of its own, for
+/// what two prompts share (instructions and tools, a chat before an edited message) a third one may share too.
+#[derive(Debug, PartialEq)]
+struct Place { to: usize, from: usize, n: usize, cut: usize }
+const CUT_MIN: usize = 512;
+fn place(hist: &[Hist], saves: &[Vec<usize>], key: &[u64], salt: u64) -> Option<Place> {
+    let same: Vec<usize> = hist.iter().map(|h| if h.salt == salt { common_prefix(&h.key, key) } else { 0 }).collect();
+    let at: Vec<usize> = same.iter().zip(saves).map(|(&c, s)| s.iter().copied().filter(|&l| l <= c).max().unwrap_or(0)).collect();
+    let n = *at.iter().max()?;
+    let far = *same.iter().max()?;
+    let cut = if far >= n + CUT_MIN && far < key.len() { far } else { 0 };
+    let free = || (0..hist.len()).filter(|&i| !hist[i].busy);
+    // The oldest free slot; an unused one before all others.
+    let old = free().min_by_key(|&i| (!hist[i].key.is_empty(), hist[i].used))?;
+    if n == 0 { return Some(Place { to: old, from: old, n, cut }); }
+    // Going on in the same slot drops what it read after `n`. That is right for the next message of a chat and for a small
+    // step back; a prompt that shares only the beginning gets a copy, and the other chat keeps its place.
+    let lost = |i: usize| hist[i].key.len() - n;
+    if let Some(i) = free().filter(|&i| at[i] == n && lost(i) * 4 <= hist[i].key.len()).min_by_key(|&i| (lost(i), hist[i].used)) { return Some(Place { to: i, from: i, n, cut }); }
+    let from = if at[old] == n { old } else { (0..hist.len()).find(|&i| at[i] == n)? };
+    Some(Place { to: old, from, n, cut })
+}
 
 impl NemoEngine {
     pub fn start(dir: &str) -> Result<NemoEngine, String> {
@@ -256,7 +292,7 @@ fn rtime(rows: usize, t: [f64; 5]) {
     }
 }
 
-fn common_prefix(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
+fn common_prefix(a: &[u64], b: &[u64]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
 
 fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
     let nslot = m.slots.len();
@@ -266,6 +302,8 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
     let mut clock = 0u64;
     let mut prefill_turn = true;
     let shared_chunk = env_usize("NEMO_SHARED_CHUNK", 1024);
+    // a save point at least this often while a prompt is read
+    let gap = env_usize("NEMO_SAVE_GAP", 8192).max(1);
     loop {
         // intake
         loop {
@@ -283,35 +321,32 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
                 let _ = j.out.send(Ev::Err(format!("prompt of {} tokens does not fit the {}-token context", j.r.prompt.len(), m.maxpos)));
                 continue;
             }
-            // best free slot: the longest checkpoint that is a prefix of the prompt, then the least recently used
-            let mut best: Option<(usize, usize)> = None;
-            for (si, h) in hist.iter().enumerate().filter(|(_, h)| !h.busy) {
-                let n = if h.salt == j.r.salt && !h.ck.is_empty() && h.ck.len() <= p.len() && common_prefix(&h.ck, p) == h.ck.len() { h.ck.len() } else { 0 };
-                if best.map_or(true, |(bs, bn)| n > bn || (n == bn && h.used < hist[bs].used)) { best = Some((si, n)); }
-            }
-            let Some((si, n)) = best else { break };
+            let sizes: Vec<(u64, usize)> = j.r.images.iter().map(|im| (im.hash, img_len(im))).collect();
+            let key = keys(p, &sizes);
+            let saves: Vec<Vec<usize>> = m.slots.iter().map(|s| s.saves.iter().map(|x| x.len).collect()).collect();
+            let Some(Place { to: si, from, n, cut }) = place(&hist, &saves, &key, j.r.salt) else { break };
             let j = waiting.pop_front().unwrap();
-            let h = &mut hist[si];
             let mut img_embs: Option<DBuf> = None;
             let mut img_pos: Vec<usize> = vec![];
             if !j.r.images.is_empty() {
-                img_pos = j.r.prompt.iter().enumerate().filter_map(|(pi, &t)| if t == 10 { Some(pi) } else { None }).collect();
-                let need_enc = img_pos.last().map_or(false, |&last_p| last_p >= n);
-                if need_enc {
-                    match m.encode_images(&j.r.images) {
+                img_pos = j.r.prompt.iter().enumerate().filter_map(|(pi, &t)| if t == IMG { Some(pi) } else { None }).collect();
+                // pictures that lie wholly in what the slot has read need no encoding
+                let (mut skip, mut before) = (0usize, 0usize);
+                for (_, c) in &sizes { if before + c <= img_pos.len() && (*c == 0 || img_pos[before + c - 1] < n) { skip += 1; before += c; } else { break; } }
+                img_pos.drain(..before);
+                if !img_pos.is_empty() && skip < j.r.images.len() {
+                    match m.encode_images(&j.r.images[skip..]) {
                         Ok(buf) => img_embs = Some(buf),
-                        Err(e) => {
-                            if n == 0 { h.ck.clear(); }
-                            let _ = j.out.send(Ev::Err(format!("vision encode failed: {e}")));
-                            continue;
-                        }
+                        Err(e) => { let _ = j.out.send(Ev::Err(format!("vision encode failed: {e}"))); continue; }
                     }
                 }
             }
-            if n == 0 { m.reset_slot(si)?; h.ck.clear(); } else { m.restore(si)?; }
+            if n == 0 { m.reset_slot(si)?; } else { m.fork(from, si, n)?; }
+            let h = &mut hist[si];
+            h.key.clear(); h.key.extend_from_slice(&key[..n]);
             clock += 1; h.busy = true; h.salt = j.r.salt; h.used = clock;
             let seed = j.r.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ clock.wrapping_mul(0x9E3779B97F4A7C15));
-            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![], dprob: vec![], out: vec![], used_id: clock, look: Lookup::default(),
+            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![], dprob: vec![], out: vec![], used_id: clock, look: Lookup::default(), key, cut,
                 at_ck: n > 0, rounds: 0, drafted: 0, accepted: 0, img_embs, img_pos });
         }
         if seqs.is_empty() { continue; }
@@ -348,7 +383,9 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             let i = pf.unwrap();
             let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
             // large chunks are faster; while other sequences are decoding, smaller ones keep their pauses short
-            let n = (plen - fed).min(if dec.is_empty() { m.mmax } else { m.mmax.min(shared_chunk) });
+            let mut n = (plen - fed).min(if dec.is_empty() { m.mmax } else { m.mmax.min(shared_chunk) });
+            let cut = seqs[i].cut;
+            if fed < cut && cut < fed + n { n = cut - fed; }
             let rows: Vec<Row> = (0..n).map(|k| Row { slot: si, tok: seqs[i].job.r.prompt[fed + k], pos: fed + k }).collect();
             if let Some(buf) = &seqs[i].img_embs {
                 let mut src_idx = vec![];
@@ -386,10 +423,12 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
                     m.mtp_cache(&mr, &msrc)?;
                 }
             }
+            hist[si].key.extend_from_slice(&seqs[i].key[fed..fed + n]);
+            let last = m.slots[si].saves.last().map_or(0, |x| x.len);
+            if done || fed + n == cut || fed + n - last >= gap { m.save(si, n - 1, fed + n == cut)?; }
             if done {
                 seqs[i].img_embs = None;
                 seqs[i].img_pos.clear();
-                m.checkpoint(si, n - 1)?; hist[si].ck = seqs[i].job.r.prompt.clone();
                 let d = dists(&m, n - 1, &[cut_of(&seqs[i].job.r)])?;
                 let t = draw(&mut seqs[i], &d[0]);
                 if send(&mut seqs[i], t) { seqs[i].next = Some(t); draft(&mut m, &mut seqs, &[(i, n - 1)])?; } else { finish(seqs.swap_remove(i), &mut hist); }
@@ -454,5 +493,45 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             ended.sort_unstable_by(|a, b| b.cmp(a));
             for i in ended { finish(seqs.swap_remove(i), &mut hist); }
         }
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+    fn h(key: std::ops::Range<u64>, busy: bool, used: u64) -> Hist { Hist { key: key.collect(), busy, salt: 0, used } }
+    fn k(shared: u64, own: u64, n: u64) -> Vec<u64> { (0..shared).chain((0..n).map(|x| 1_000_000 * own + x)).collect() }
+    #[test]
+    fn the_next_message_goes_on_in_its_slot() {
+        let v = [h(0..100, false, 5), h(0..0, false, 0)];
+        assert_eq!(place(&v, &[vec![60, 100], vec![]], &k(100, 1, 50), 0), Some(Place { to: 0, from: 0, n: 100, cut: 0 }));
+        // The same prompt again: from its end.
+        assert_eq!(place(&v, &[vec![60, 100], vec![]], &k(100, 1, 0), 0), Some(Place { to: 0, from: 0, n: 100, cut: 0 }));
+    }
+    #[test]
+    fn a_chat_that_shares_the_beginning_does_not_take_the_slot() {
+        let v = [h(0..10_000, false, 1), h(0..0, false, 0)];
+        assert_eq!(place(&v, &[vec![3000, 10_000], vec![]], &k(3000, 1, 900), 0), Some(Place { to: 1, from: 0, n: 3000, cut: 0 }));
+        // No save point there yet: read from the start, and leave one.
+        assert_eq!(place(&v, &[vec![10_000], vec![]], &k(3000, 1, 900), 0), Some(Place { to: 1, from: 1, n: 0, cut: 3000 }));
+        // Also from a slot at work.
+        let v = [h(0..10_000, true, 1), h(0..0, false, 0)];
+        assert_eq!(place(&v, &[vec![3000, 10_000], vec![]], &k(3000, 1, 900), 0), Some(Place { to: 1, from: 0, n: 3000, cut: 0 }));
+        assert_eq!(place(&[h(0..10, true, 1)], &[vec![10]], &k(10, 1, 5), 0), None);
+    }
+    #[test]
+    fn a_small_step_back_stays_and_the_oldest_makes_room() {
+        let v = [h(0..10_000, false, 9), h(500_000..500_100, false, 3)];
+        assert_eq!(place(&v, &[vec![8192, 10_000], vec![100]], &k(9000, 1, 90), 0), Some(Place { to: 0, from: 0, n: 8192, cut: 9000 }));
+        assert_eq!(place(&v, &[vec![8192, 10_000], vec![100]], &k(0, 1, 90), 0), Some(Place { to: 1, from: 1, n: 0, cut: 0 }));
+        let mut v = v; v[0].salt = 7;
+        assert_eq!(place(&v, &[vec![8192, 10_000], vec![100]], &k(10_000, 1, 90), 0), Some(Place { to: 1, from: 1, n: 0, cut: 0 }), "another salt shares nothing");
+    }
+    #[test]
+    fn pictures_count_where_they_stand() {
+        let (a, b) = (keys(&[1, 10, 10, 13, 5], &[(77, 2)]), keys(&[1, 10, 10, 13, 5, 10, 13], &[(77, 2), (78, 1)]));
+        assert_eq!(common_prefix(&a, &b), 5);
+        assert_eq!(common_prefix(&a, &keys(&[1, 10, 10, 13, 5], &[(79, 2)])), 1);
+        assert_ne!(keys(&[10], &[(10, 1)]), keys(&[10], &[]));
     }
 }

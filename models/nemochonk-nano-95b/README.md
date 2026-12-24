@@ -18,6 +18,20 @@ Serve: `scripts/serve.sh [addr] [--no-vision]` (OpenAI-compatible; default `127.
 | `eval/`, `bench/` | GSM8K A/B (`ab.sh`), throughput (`tp.py`, `sweep.sh`, `longp.py`) |
 | `tools/` | GPU NVFP4 GPTQ v2 calibration (`gptq4_gpu.cu`, `gptq4_gpu.py`) and weight utilities |
 
+### What is read again, and what is not
+
+Each of the `NEMO_SLOTS` conversations keeps up to `NEMO_SAVES` (16) save points, about 28 MB each: at the end of every prompt, every
+`NEMO_SAVE_GAP` (8,192) tokens while a prompt is read, and where another prompt went a different way. A request goes on from the
+last one that lies in what it shares with any slot:
+
+- the next message of a chat, or the same request again, reads only what is new; an earlier message edited reads from the save point before it;
+- a request that was stopped while its prompt was read goes on from the last save point;
+- a chat that shares only the beginning (instructions and tools) gets a copy in another slot, also while the first one is answering;
+- pictures are compared where they stand in the prompt: adding one reads and encodes only that one.
+
+A copy gives word for word the answer of a prompt read from the start in the same pieces. Reading a prompt in one piece or in two
+rounds differently, so a greedy answer after reuse can differ in wording from one without. `cache_salt` keeps requests apart.
+
 Tests: `relay nemo-selftest`, `relay mistral-test <weights> tok_check/vectors.jsonl`, `NEMO_SCORE_CHUNK=4 relay nemo-score`.
 Profiling: `NEMO_KPROF=1 relay nemo-bench <weights>` (GPU time per kernel); `NEMO_KPROF=1 relay nemo-pfbench <weights> <ids> [chunk] [lengths]` for prefill;
 `relay nemo-pfcheck <weights> <ids> <chunk> <NEMO_PF bits>[:chunk],...` compares the loss and output hash of several prefill settings.

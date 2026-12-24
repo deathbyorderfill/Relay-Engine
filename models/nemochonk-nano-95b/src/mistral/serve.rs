@@ -156,7 +156,6 @@ impl Server {
     fn chat(&self, w: &mut TcpStream, body: &Json) -> std::io::Result<()> {
         let (g, open_think) = match chat::render(&self.tok, body).and_then(|p| {
             let mut g = self.gen_request(body, p.ids, DEFAULT_MAX_TOKENS)?;
-            if p.img_salt != 0 { g.salt = (g.salt ^ p.img_salt).wrapping_mul(0x100000001b3).max(1); }
             g.images = p.images;
             g.client = w.try_clone().ok().map(Arc::new);
             Ok((g, p.open_think))
