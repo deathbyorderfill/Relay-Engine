@@ -59,7 +59,7 @@ At temperature 1 the two versions draw their random numbers in different ways: t
 | Drafted = plain decoding, same seed, temperatures 0, 0.6 and 1 | 4,500 of 4,500 tokens on 6 prompts |
 | Rows of random draft trees over 1-4 requests against plain decoding (`glimmer-exact`) | 89 of 89 bit-identical |
 | Four requests at once against each alone, temperatures 0, 0.6 and 1 | 24 of 24 texts identical |
-| GSM8K-300, greedy, low effort | 296/300 = 98.7 % (before: 296 and 297 in two runs) |
+| GSM8K-300, greedy, low effort | 296/300 = 98.7 % (version before: 297; earlier builds: 296 and 297) |
 | Loss on 12,252 tokens of repository text | 0.7120, top-1 83.77 % (2026-12-22: 0.7126, 83.79 %) |
 | Against the NumPy reference (`ref/glimmer_ref.py`) | 128 tokens one by one: top-1 124/128, mean KL 1.1e-3 (2026-12-22: 124/128, 0.9e-3) |
 | Needles at 2k-103k tokens, tool loop (`eval/gates.py`) | all found; 6/6 runs fixed the bugs, no repeated calls |
