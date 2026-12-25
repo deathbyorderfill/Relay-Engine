@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/NemoChonk%2095B--A7B-90%20prose%20%7C%204380%20prefill-10B981?style=flat&colorA=222222" alt="NemoChonk 95B-A7B">
   <img src="https://img.shields.io/badge/NemoChonk%20Flash%20422B--A24B-40.8%20code%20%7C%201065%20prefill-14B8A6?style=flat&colorA=222222" alt="NemoChonk Flash 422B-A24B">
   <img src="https://img.shields.io/badge/Qwen4%2035B--A3B-256%20code%20%7C%20137%20prose-38BDF8?style=flat&colorA=222222" alt="Qwen4 35B-A3B">
-  <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-103%20edit%20%7C%2089%20math%20%7C%20202%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
+  <img src="https://img.shields.io/badge/Muse--Glimmer%201.5%2030B-206%20edit%20%7C%20105%20math%20%7C%20307%204--stream-A78BFA?style=flat&colorA=222222" alt="Muse-Glimmer 1.5 30B">
 </p>
 
 ```
@@ -28,7 +28,7 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 ## Promoted Models
 
 <p align="center">
-  <img src="docs/assets/spark-speed.png" alt="Bar charts of tokens per second on one DGX Spark. Code, one request: NemoChonk Nano 105, NemoChonk Flash 41, Qwen4 256, Muse Glimmer 59. Prose: 90, 33, 137, 38 to 56. Four requests at once: 164, not measured, 376, 202. Reading the prompt: 4,378, 1,065, 8,128, 1,195." width="900" />
+  <img src="docs/assets/spark-speed.png" alt="Bar charts of tokens per second on one DGX Spark. Code, one request: NemoChonk Nano 105, NemoChonk Flash 41, Qwen4 256, Muse Glimmer 100. Prose: 90, 33, 137, 47 to 59. Four requests at once: 164, not measured, 376, 307. Reading the prompt: 4,378, 1,065, 8,128, 1,238." width="900" />
 </p>
 
 ### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
@@ -83,17 +83,18 @@ Served rows, prefill rows and the `NVFP4` GSM8K result were measured on 2026-12-
 
 ### Muse-Glimmer-1.5-30B + DFlash-2 ([`models/muse-glimmer-30b/`](models/muse-glimmer-30b/README.md))
 
-Dense 52-layer NVFP4 (14.6 GiB) + DFlash-2 23-node branching speculative tree (`gl_attn_tree`) with shared-memory-staged `gl_g4x` (`204–236 GB/s` of the GB10 `238 GB/s` roof), vectorized `uint4` BF16 epilogues, SWA-tuned attention splits (`ns_swa=8`), and a lossless 125.9k-row ASCII+punctuation drafter sub-head (`GLIMMER_SUBHEAD=1`) delivering bit-identical output to plain decoding on a single NVIDIA DGX Spark GB10:
+Dense 52-layer model on its published NVFP4 weights (14.5 GB read per pass, nothing requantised) with its DFlash-2 drafter: weights laid out in reading order and brought into L2 ahead of the kernels, draft trees of up to 47 nodes chosen with the request's own random numbers and with what the model itself predicted in earlier passes. Output is bit-identical to plain decoding:
 
 | Metric (Single DGX Spark GB10) | **Muse-Glimmer-1.5-30B (NVFP4 + DFlash-2)** |
 |---|---:|
-| **Decode (greedy, 1 stream)** | **89 math / 84 edit / 75 code / 42–45 prose tok/s** *(plain: 14.0)* |
-| **Decode (`T=1.0`, 1 stream)** | **103 edit / 73 math / 59 code / 38–56 prose tok/s** |
-| **4-Stream Aggregate (GSM8K)** | **202 tok/s** |
-| **Round Timing (`ROWS=24`)** | **10.8 ms draft + 75.4–76.8 ms verify** *(65.8 ms DRAM floor)* |
-| **Prefill, served (3.5K / 28K / 90K prompt)** | **1,195 / 1,116 / 933 tok/s** *(previously 964 / 897 / 769; 103K needles 100% found)* |
+| **Agent coding tasks (4 tasks, `T=1.0`, 1 stream)** | **73 tok/s** *(2026-12-22: 49.7)* |
+| **Decode (greedy, 1 stream)** | **184 edit / 107 code / 105 math / 57–62 prose tok/s** *(plain: 16)* |
+| **Decode (`T=1.0`, 1 stream)** | **206 edit / 100 code / 101 math / 47–59 prose tok/s** |
+| **4-Stream Aggregate (GSM8K)** | **307 tok/s** *(2026-12-22: 202)* |
+| **Round timing (48 rows)** | **8 ms draft + 63–66 ms verify** *(60 ms at the memory's full rate)* |
+| **Prefill, served (3.5K / 28K / 90K prompt)** | **1,238 / 1,151 / 953 tok/s** |
 | **GSM8K-300 (greedy, low effort)** | **297/300 (99.0%)** |
-| **Parity & Reference** | **250/250 token-identical** (greedy & `T=1`), NumPy ref `16/16` (`KL 5.8e-5`) |
+| **Parity** | **4,500/4,500 tokens identical to plain decoding** (`T=0`, `0.6` and `1`) |
 
 ## On the Spark
 

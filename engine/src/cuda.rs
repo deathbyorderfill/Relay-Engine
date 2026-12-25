@@ -85,6 +85,8 @@ pub mod attr {
     pub const MAX_PERSISTING_L2: i32 = 108;
 }
 pub const FUNC_ATTR_MAX_DYN_SMEM: i32 = 8;
+const FUNC_ATTR_SMEM_CARVEOUT: c_int = 9;
+const SMEM_CARVEOUT_MAX: c_int = 100;
 pub const HOSTREG_READ_ONLY: u32 = 0x08;
 
 #[derive(Debug, Clone)]
@@ -214,13 +216,15 @@ impl HostReg {
 }
 impl Drop for HostReg { fn drop(&mut self) { unsafe { cuMemHostUnregister(self.host); } } }
 
-pub struct Module { pub m: CUmodule }
+/// `wide`: its kernels ask for all the shared memory an SM can have. Kernels run side by side only if they agree on how an SM splits its memory.
+pub struct Module { pub m: CUmodule, wide: bool }
 impl Module {
     pub fn load(image: &[u8]) -> Result<Module> {
         let mut m = std::ptr::null_mut();
         unsafe { ck(cuModuleLoadData(&mut m, image.as_ptr() as *const c_void), "cuModuleLoadData")? };
-        Ok(Module { m })
+        Ok(Module { m, wide: false })
     }
+    pub fn load_wide(image: &[u8]) -> Result<Module> { let mut m = Module::load(image)?; m.wide = true; Ok(m) }
     /// write a 4-byte __device__ variable of this module (synchronous)
     pub fn set_global_i32(&self, name: &str, v: i32) -> Result<()> {
         let c = CString::new(name).unwrap();
@@ -243,6 +247,7 @@ impl Module {
         let c = CString::new(name).unwrap();
         let mut f = std::ptr::null_mut();
         unsafe { ck(cuModuleGetFunction(&mut f, self.m, c.as_ptr()), &format!("cuModuleGetFunction({name})"))? };
+        if self.wide { unsafe { ck(cuFuncSetAttribute(f, FUNC_ATTR_SMEM_CARVEOUT, SMEM_CARVEOUT_MAX), "cuFuncSetAttribute")?; } }
         Ok(Func { f })
     }
 }
@@ -274,7 +279,8 @@ macro_rules! args {
     ($($x:expr),* $(,)?) => { [$( &$x as *const _ as *mut std::ffi::c_void ),*] };
 }
 
-pub struct Stream { pub s: CUstream }
+/// `waits`: how often sync has returned
+pub struct Stream { pub s: CUstream, waits: std::cell::Cell<u64> }
 /// device-to-device copy on a stream
 pub fn copy_d2d(dst: CUdeviceptr, src: CUdeviceptr, n: usize, s: &Stream) -> Result<()> {
     unsafe { ck(cuMemcpyDtoDAsync_v2(dst, src, n, s.s), "cuMemcpyDtoDAsync") }
@@ -297,11 +303,12 @@ pub fn zero_async(dst: u64, n: usize, s: &Stream) -> Result<()> {
     unsafe { ck(cuMemsetD8Async(dst, 0, n, s.s), "cuMemsetD8Async") }
 }
 impl Stream {
-    pub fn null() -> Stream { Stream { s: std::ptr::null_mut() } }
-    pub fn new() -> Result<Stream> { let mut s = std::ptr::null_mut(); unsafe { ck(cuStreamCreate(&mut s, 1), "cuStreamCreate")? }; Ok(Stream { s }) }
+    pub fn null() -> Stream { Stream { s: std::ptr::null_mut(), waits: Default::default() } }
+    pub fn new() -> Result<Stream> { let mut s = std::ptr::null_mut(); unsafe { ck(cuStreamCreate(&mut s, 1), "cuStreamCreate")? }; Ok(Stream { s, waits: Default::default() }) }
     /// non-blocking stream with a scheduling priority (lower = more urgent)
-    pub fn with_priority(p: i32) -> Result<Stream> { let mut s = std::ptr::null_mut(); unsafe { ck(cuStreamCreateWithPriority(&mut s, 1, p), "cuStreamCreateWithPriority")? }; Ok(Stream { s }) }
-    pub fn sync(&self) -> Result<()> { unsafe { ck(cuStreamSynchronize(self.s), "cuStreamSynchronize") } }
+    pub fn with_priority(p: i32) -> Result<Stream> { let mut s = std::ptr::null_mut(); unsafe { ck(cuStreamCreateWithPriority(&mut s, 1, p), "cuStreamCreateWithPriority")? }; Ok(Stream { s, waits: Default::default() }) }
+    pub fn sync(&self) -> Result<()> { unsafe { ck(cuStreamSynchronize(self.s), "cuStreamSynchronize")? }; self.waits.set(self.waits.get() + 1); Ok(()) }
+    pub fn waits(&self) -> u64 { self.waits.get() }
     /// Pin a device memory range in GB10's persisting L2 cache (CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1).
     pub fn set_l2_window(&self, base_ptr: u64, num_bytes: usize, hit_ratio: f32) -> Result<()> {
         #[repr(C)]

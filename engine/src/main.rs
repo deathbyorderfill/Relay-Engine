@@ -13,6 +13,12 @@ mod json;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_engine.rs"] mod nemo_engine;
 #[path = "../../models/muse-glimmer-30b/src/glimmer.rs"] mod glimmer;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_draft.rs"] mod glimmer_draft;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_look.rs"] mod glimmer_look;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_make.rs"] mod glimmer_make;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_samples.rs"] mod glimmer_samples;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_net.rs"] mod glimmer_net;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_tree.rs"] mod glimmer_tree;
+#[path = "../../models/muse-glimmer-30b/src/glimmer_tree_weights.rs"] mod glimmer_tree_weights;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_engine.rs"] mod glimmer_engine;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_chat.rs"] mod glimmer_chat;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_serve.rs"] mod glimmer_serve;
@@ -339,12 +345,15 @@ fn main() {
             a.get(6).and_then(|x| x.parse().ok()).unwrap_or(1024),
         ),
         "glimmer-bench" => glimmer_engine::cli_bench(&a[2], &a[3], &a[4], a.get(5).and_then(|x| x.parse().ok()).unwrap_or(256)),
-        "glimmer-tree" => glimmer_engine::cli_tree(&a[2], &a[3], &a[4], a.get(5).and_then(|x| x.parse().ok()).unwrap_or(256)),
+        "glimmer-replay" => { let n = |i: usize, d: usize| a.get(i).and_then(|x| x.parse().ok()).unwrap_or(d); glimmer_engine::cli_replay(&a[2], &a[3], &a[4], &a[5], n(6, 0), n(7, usize::MAX), n(8, usize::MAX)) }
+        "glimmer-exact" => glimmer::cli_exact(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(3000)),
         "glimmer-score" => glimmer_engine::cli_score(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(2048)),
-        "glimmer-pass" => glimmer::cli_pass(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(512)),
+        "glimmer-pass" => glimmer::cli_pass(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(512), a.get(5).is_some()),
         "glimmer-pfbench" => glimmer::cli_pfbench(&a[2], &a[3], a[4].parse().expect("rows per pass"), &a[5].split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()),
         "glimmer-pfcheck" => glimmer::cli_pfcheck(&a[2], &a[3], &a[4], a.get(5).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX)),
         "glimmer-pfexact" => glimmer::cli_pfexact(&a[2], &a[3]),
+        "glimmer-draftpass" => glimmer_draft::cli_draftpass(&a[2], &a[3], a[4].parse().unwrap()),
+        "glimmer-look" => glimmer_make::cli_make(&a[2], &a[3], &a[4..]),
         "glimmer-gemm" => glimmer::cli_gemm(&a[2], &a[3]),
         "glimmer-serve" => glimmer_serve(&a[2], a.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:30000"), a.get(4).map(|s| s.as_str())),
         "glimmer-text" => glimmer_chat::cli_text(&a[2]),
