@@ -111,6 +111,15 @@ Limits: prose is hard to predict, so it stays below agent work. More rows do not
 Passes of 224 rows and more use `gl_t32_prompt` (128 x 128 tiles, weights decoded exactly to BF16) and `gl_attn_t16` (16 rows per attention block);
 shorter ones run on the decode kernels, which are faster there.
 
+All matrices take 16-bit inputs. Meta trained the MLP for 4-bit inputs, which the chip multiplies three times faster, but they cost quality. Rounding tested
+in prompt passes only (`glimmer-pfcheck`, 12k + 14k tokens, loss against 16-bit inputs, mean of both texts):
+
+| MLP in prompts | Loss | Multiply, 1,024 rows (`glimmer-gemm8`) |
+|---|---:|---:|
+| 16-bit inputs (in use) | - | 77 TFLOPS |
+| FP8 inputs and weights | +0.0002 +- 0.0006 | 100-108 TFLOPS |
+| NVFP4 inputs | +0.0041 +- 0.0013 | 237 TFLOPS |
+
 ## Traps
 
 - **Overlapped launches.** A kernel argument marked `const T* __restrict__` loads as constant data, and the assembler may move such a load above

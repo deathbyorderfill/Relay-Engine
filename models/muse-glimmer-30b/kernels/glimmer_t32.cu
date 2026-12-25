@@ -233,7 +233,9 @@ extern "C" __global__ void gl_t32_pack(const uint8_t* W, const uint8_t* S, int N
 // stages in shared memory. Sums run in the order of gemm(), so a prompt pass and a decode pass give the same bits. rb, t0: see gl_t32_pack.
 // grid (ceil(M / 128), ceil(N / 128)) x 256, dynamic shared memory 2 * (4 * 2304 + 128 * 272)
 constexpr int PXS = 272, PX = 128 * PXS;                     // 272: padding against bank conflicts
-template <bool S6> __device__ __forceinline__ void prompt(const uint8_t* W, int rb, int t0, uint32_t lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { PDL_LAUNCH; PDL_WAIT;
+// R (quality tests only): bit 0 = weights, bit 1 = activations rounded to the 4 significant bits of FP8 E4M3 (nearest, ties to even)
+__device__ __forceinline__ uint32_t rnd8(uint32_t w) { return (w + 0x00070007u + ((w >> 4) & 0x00010001u)) & 0xFFF0FFF0u; }
+template <bool S6, int R = 0> __device__ __forceinline__ void prompt(const uint8_t* W, int rb, int t0, uint32_t lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { PDL_LAUNCH; PDL_WAIT;
     constexpr int TB = tb(S6), PW = 4 * TB, PST = PW + PX;
     extern __shared__ __align__(16) uint8_t sm[];
     const int MB = gridDim.x, NB = gridDim.y, bid = blockIdx.x + blockIdx.y * MB, grp = bid / (8 * NB), fm = grp * 8, gm = min(8, MB - fm), rem = bid - grp * 8 * NB;
@@ -264,13 +266,14 @@ template <bool S6> __device__ __forceinline__ void prompt(const uint8_t* W, int 
         for (int j = 0; j < 4; j++) {
             uint4 x[8];
 #pragma unroll
-            for (int c = 0; c < 8; c++) x[c] = *reinterpret_cast<const uint4*>(xb + (c * 8 + g) * PXS + j * 16);
+            for (int c = 0; c < 8; c++) { x[c] = *reinterpret_cast<const uint4*>(xb + (c * 8 + g) * PXS + j * 16); if (R & 2) x[c] = make_uint4(rnd8(x[c].x), rnd8(x[c].y), rnd8(x[c].z), rnd8(x[c].w)); }
 #pragma unroll
             for (int h = 0; h < 2; h++) {
                 const uint32_t ca = reinterpret_cast<const uint32_t*>(&cc[2 * h])[j], cb = reinterpret_cast<const uint32_t*>(&cc[2 * h + 1])[j];
                 const __nv_bfloat162 sa = scale<S6>(s, 4 * h + (j >> 1), lo), sb = scale<S6>(s, 4 * h + 2 + (j >> 1), lo);
                 uint32_t A[2][4];
                 dec4(ca, sa, A[0][0], A[0][2]); dec4(ca >> 16, sa, A[1][0], A[1][2]); dec4(cb, sb, A[0][1], A[0][3]); dec4(cb >> 16, sb, A[1][1], A[1][3]);
+                if (R & 1) for (int i = 0; i < 8; i++) A[i >> 2][i & 3] = rnd8(A[i >> 2][i & 3]);
 #pragma unroll
                 for (int c = 0; c < 8; c++) mma(acc[h][c], A[0][0], A[0][1], A[0][2], A[0][3], x[c].x, x[c].y);
 #pragma unroll
@@ -291,3 +294,5 @@ template <bool S6> __device__ __forceinline__ void prompt(const uint8_t* W, int 
 }
 #define PROMPT(NAME, S6) extern "C" __global__ void __launch_bounds__(256) NAME(const uint8_t* W, int rb, int t0, int lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { prompt<S6>(W, rb, t0, lo, gs, X, Y, N, K, M); }
 PROMPT(gl_t32_prompt, false) PROMPT(gl_t32s_prompt, true)
+#define PROMPTR(NAME, S6, R) extern "C" __global__ void __launch_bounds__(256) NAME(const uint8_t* W, int rb, int t0, int lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { prompt<S6, R>(W, rb, t0, lo, gs, X, Y, N, K, M); }
+PROMPTR(gl_t32_prompt_r2, false, 2) PROMPTR(gl_t32s_prompt_r2, true, 2) PROMPTR(gl_t32_prompt_r3, false, 3) PROMPTR(gl_t32s_prompt_r3, true, 3)
