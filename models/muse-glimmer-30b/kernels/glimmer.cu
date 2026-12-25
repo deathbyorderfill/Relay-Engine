@@ -64,10 +64,15 @@ extern "C" __global__ void __launch_bounds__(256) gl_embed(const uint8_t* __rest
     for (int k = 0; k < 26; k++) R[(size_t)r * GD + threadIdx.x + 256 * k] = F2B(v[k] * ri);
 }
 
+// Inputs of the prompt multiply (glimmer_t32.cu, bulk()) lie as it reads them: tiles of 128 rows, in them blocks of 128 columns, in those the rows 272 bytes apart.
+// Address of row r, column block c, of a matrix of nk column blocks
+__device__ __forceinline__ uint8_t* blocked(void* X, size_t r, int nk, int c) { return reinterpret_cast<uint8_t*>(X) + ((r >> 7) * nk + c) * 34816 + (r & 127) * 272; }
+
 // Fused sublayer epilogue + next prologue:
 //   if Y:  R += postnorm(Y * ys)              (Wpost given: gain 1 + Wpost, eps_post; Wpost null: plain residual add)
 //   X = rmsnorm(R) * (centered ? 1 + Wn : Wn)
-//   snap: X /= g, g = amax(X)/2688, then NVFP4-snapped (what the W4A4 GEMMs consume); g goes to rs[r]
+//   snap 2: X in blocks (see blocked)
+//   snap 1: X /= g, g = amax(X)/2688, then NVFP4-snapped (what the W4A4 GEMMs consume); g goes to rs[r]
 // grid M x 256
 // Fast coalesced uint4 path when snap == 0 (8 bf16 per 16B load/store -> 8x fewer memory ops; exact snap16 path when snap != 0).
 extern "C" __global__ void __launch_bounds__(256) gl_add_norm(const bf16* Y, const float* ys, bf16* R,
@@ -76,7 +81,7 @@ extern "C" __global__ void __launch_bounds__(256) gl_add_norm(const bf16* Y, con
     const int r = blockIdx.x, t = threadIdx.x;
     if (dead) for (int i = t; i < dn / 128; i += 256) L2_DISCARD(dead + (size_t)r * dn + i * 128);      // the input of the matrix before: done with
     bf16* rr = R + (size_t)r * GD; bf16* xr = X + (size_t)r * GD;
-    if (!snap) {
+    if (snap != 1) {
         constexpr int NV = GD / 8; // 832 uint4s = 3*256 + 64
         float v[4][8]; float ss = 0.f;
         if (Y) {
@@ -154,7 +159,7 @@ extern "C" __global__ void __launch_bounds__(256) gl_add_norm(const bf16* Y, con
                     const __nv_bfloat162 xb = __floats2bfloat162_rn(v[k][2 * j] * ri * g0, v[k][2 * j + 1] * ri * g1);
                     out[j] = *reinterpret_cast<const uint32_t*>(&xb);
                 }
-                xv[idx] = make_uint4(out[0], out[1], out[2], out[3]);
+                (snap ? reinterpret_cast<uint4*>(blocked(X, r, GD / 128, idx >> 4)) + (idx & 15) : xv + idx)[0] = make_uint4(out[0], out[1], out[2], out[3]);
             }
         }
         return;
@@ -415,8 +420,8 @@ extern "C" __global__ void gl_compact(bf16* const* bufs, const int4* e, const in
     if (k < x.z) b[(size_t)(x.y + k) * nkv * 16] = v;
 }
 
-// merge splits; O = bf16(o / l) [* sigmoid(G)]. One warp per head. grid (nq / 8, M) x 256
-extern "C" __global__ void __launch_bounds__(256) gl_attn_red(const float* tmp, int ns, int nq, const bf16* G, bf16* O, uint8_t* Q) { PDL_ENTRY
+// merge splits; O = bf16(o / l) [* sigmoid(G)], blocks: as blocked() (a head is a block of columns). One warp per head. grid (nq / 8, M) x 256
+extern "C" __global__ void __launch_bounds__(256) gl_attn_red(const float* tmp, int ns, int nq, const bf16* G, bf16* O, uint8_t* Q, int blocks) { PDL_ENTRY
     const size_t r = blockIdx.y; const int h = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
     const float* b = tmp + (r * nq + h) * ns * 132;
     float m = -INFINITY, L = 0.f, o[4] = {0.f, 0.f, 0.f, 0.f};
@@ -427,11 +432,11 @@ extern "C" __global__ void __launch_bounds__(256) gl_attn_red(const float* tmp, 
         const float4 v = *reinterpret_cast<const float4*>(p + 4 + 4 * l);
         o[0] += w * v.x; o[1] += w * v.y; o[2] += w * v.z; o[3] += w * v.w;
     }
-    const float inv = 1.f / L; const size_t at = (r * nq + h) * 128 + 4 * l;
+    const float inv = 1.f / L; const size_t at = (r * nq + h) * 128 + 4 * l; bf16* to = blocks ? reinterpret_cast<bf16*>(blocked(O, r, nq, h)) + 4 * l : O + at;
     __syncthreads(); { const uint8_t* d = reinterpret_cast<const uint8_t*>(tmp + (r * nq + blockIdx.x * 8) * ns * 132); for (int i = threadIdx.x; i < 33 * ns; i += 256) L2_DISCARD(d + i * 128); }
     const size_t gq = (r * nq + blockIdx.x * 8) * 256; if (Q && threadIdx.x < 16) L2_DISCARD(Q + gq + threadIdx.x * 128);
 #pragma unroll
-    for (int j = 0; j < 4; j++) { float v = RND(o[j] * inv); if (G) v *= RND(1.f / (1.f + expf(-B2F(G[at + j])))); O[at + j] = F2B(v); }
+    for (int j = 0; j < 4; j++) { float v = RND(o[j] * inv); if (G) v *= RND(1.f / (1.f + expf(-B2F(G[at + j])))); to[j] = F2B(v); }
     if (Q) { __syncthreads(); if (threadIdx.x < 16) L2_DISCARD(reinterpret_cast<const uint8_t*>(G) + gq + threadIdx.x * 128); }
 }
 

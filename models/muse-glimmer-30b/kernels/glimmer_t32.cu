@@ -235,7 +235,7 @@ extern "C" __global__ void gl_t32_pack(const uint8_t* W, const uint8_t* S, int N
 constexpr int PXS = 272, PX = 128 * PXS;                     // 272: padding against bank conflicts
 // R (quality tests only): bit 0 = weights, bit 1 = activations rounded to the 4 significant bits of FP8 E4M3 (nearest, ties to even)
 __device__ __forceinline__ uint32_t rnd8(uint32_t w) { return (w + 0x00070007u + ((w >> 4) & 0x00010001u)) & 0xFFF0FFF0u; }
-template <bool S6, int R = 0> __device__ __forceinline__ void prompt(const uint8_t* W, int rb, int t0, uint32_t lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { PDL_LAUNCH; PDL_WAIT;
+template <bool S6, int R = 0, int AB = 0> __device__ __forceinline__ void prompt(const uint8_t* W, int rb, int t0, uint32_t lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { PDL_LAUNCH; PDL_WAIT;
     constexpr int TB = tb(S6), PW = 4 * TB, PST = PW + PX;
     extern __shared__ __align__(16) uint8_t sm[];
     const int MB = gridDim.x, NB = gridDim.y, bid = blockIdx.x + blockIdx.y * MB, grp = bid / (8 * NB), fm = grp * 8, gm = min(8, MB - fm), rem = bid - grp * 8 * NB;
@@ -245,8 +245,8 @@ template <bool S6, int R = 0> __device__ __forceinline__ void prompt(const uint8
     const uint8_t* w = W + ((size_t)(n0 / rb) * nk * 8 + t0 + (rb == 256 ? (n0 >> 7 & 1) * 4 : 0)) * TB;
     auto stage = [&](int q) {
         uint8_t* b = sm + (q & 1) * PST;
-        for (int i = tid; i < PW / 16; i += 256) cpx(b + 16 * i, w + (size_t)q * 8 * TB + 16 * i);
-        for (int i = tid; i < 128 * 16; i += 256) cpx(b + PW + (i >> 4) * PXS + (i & 15) * 16, X + (size_t)(m0 + min(i >> 4, ntok - 1)) * K + q * 128 + (i & 15) * 8);
+        if (AB & 32) q &= 1; if (!(AB & 16) || q < 2) for (int i = tid; i < PW / 16; i += 256) cpx(b + 16 * i, w + (size_t)q * 8 * TB + 16 * i);
+        if (!(AB & 8) || q < 2) for (int i = tid; i < 128 * 16; i += 256) cpx(b + PW + (i >> 4) * PXS + (i & 15) * 16, X + (size_t)(m0 + min(i >> 4, ntok - 1)) * K + q * 128 + (i & 15) * 8);
         asm volatile("cp.async.commit_group;" ::: "memory"); };
     float acc[2][8][4];
 #pragma unroll
@@ -258,7 +258,7 @@ template <bool S6, int R = 0> __device__ __forceinline__ void prompt(const uint8
     for (int q = 0; q < nk; q++) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        if (q + 1 < nk) stage(q + 1);
+        if (q + 1 < nk && (!(AB & 1) || q < 1)) stage(q + 1);
         const uint8_t* b = sm + (q & 1) * PST;
         const uint4* cw = reinterpret_cast<const uint4*>(b + wr * TB) + l; const uint8_t* sp = b + wr * TB + 2048; const uint2 s = S6 ? make_uint2(reinterpret_cast<const uint32_t*>(sp)[l], reinterpret_cast<const uint16_t*>(sp + 128)[l]) : reinterpret_cast<const uint2*>(sp)[l]; const uint8_t* xb = b + PW + wc * 64 * PXS + t * 64;
         const uint4 cc[4] = {cw[0], cw[32], cw[64], cw[96]};
@@ -272,7 +272,7 @@ template <bool S6, int R = 0> __device__ __forceinline__ void prompt(const uint8
                 const uint32_t ca = reinterpret_cast<const uint32_t*>(&cc[2 * h])[j], cb = reinterpret_cast<const uint32_t*>(&cc[2 * h + 1])[j];
                 const __nv_bfloat162 sa = scale<S6>(s, 4 * h + (j >> 1), lo), sb = scale<S6>(s, 4 * h + 2 + (j >> 1), lo);
                 uint32_t A[2][4];
-                dec4(ca, sa, A[0][0], A[0][2]); dec4(ca >> 16, sa, A[1][0], A[1][2]); dec4(cb, sb, A[0][1], A[0][3]); dec4(cb >> 16, sb, A[1][1], A[1][3]);
+                if (AB & 2) { for (int i = 0; i < 8; i++) A[i >> 2][i & 3] = (i & 1 ? cb : ca) + i; } else { dec4(ca, sa, A[0][0], A[0][2]); dec4(ca >> 16, sa, A[1][0], A[1][2]); dec4(cb, sb, A[0][1], A[0][3]); dec4(cb >> 16, sb, A[1][1], A[1][3]); }
                 if (R & 1) for (int i = 0; i < 8; i++) A[i >> 2][i & 3] = rnd8(A[i >> 2][i & 3]);
 #pragma unroll
                 for (int c = 0; c < 8; c++) mma(acc[h][c], A[0][0], A[0][1], A[0][2], A[0][3], x[c].x, x[c].y);
@@ -280,8 +280,9 @@ template <bool S6, int R = 0> __device__ __forceinline__ void prompt(const uint8
                 for (int c = 0; c < 8; c++) mma(acc[h][c], A[1][0], A[1][1], A[1][2], A[1][3], x[c].z, x[c].w);
             }
         }
-        __syncthreads();
+        if (!(AB & 4)) __syncthreads();
     }
+    if (AB & 4) __syncthreads();
     bf16* y = reinterpret_cast<bf16*>(sm); gs *= 1024.f;     // [token][128 + 8]
 #pragma unroll
     for (int h = 0; h < 2; h++)
@@ -296,3 +297,89 @@ template <bool S6, int R = 0> __device__ __forceinline__ void prompt(const uint8
 PROMPT(gl_t32_prompt, false) PROMPT(gl_t32s_prompt, true)
 #define PROMPTR(NAME, S6, R) extern "C" __global__ void __launch_bounds__(256) NAME(const uint8_t* W, int rb, int t0, int lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { prompt<S6, R>(W, rb, t0, lo, gs, X, Y, N, K, M); }
 PROMPTR(gl_t32_prompt_r2, false, 2) PROMPTR(gl_t32s_prompt_r2, true, 2) PROMPTR(gl_t32_prompt_r3, false, 3) PROMPTR(gl_t32s_prompt_r3, true, 3)
+
+// Prompt passes: 128 weight rows x 128 tokens per block (4 x 2 warps, each 32 rows x 64 tokens), 128 columns per stage, two stages in shared memory. The copy
+// engine of the SM fills them (one bulk copy per token row and per weight tile), so that the copies stay out of the way of the warps' own loads.
+// Same sums in the same order as prompt(): same bits. Up to 4 matrices per launch (rb = 256), or MLP: rows 0-63 of a block are gate, 64-127 up of the same
+// outputs, and it writes bf16(bf16(silu(gate)) * up). grid (ceil(M / 128), row blocks of all matrices) x 256, dynamic shared memory BSM
+constexpr int BST = PX + 4 * 2304, BSM = 2 * BST;
+__device__ __forceinline__ uint32_t sadr(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+template <bool S6, bool MLP, int AB = 0> __device__ __forceinline__ void bulk(const Args& a, const bf16* X, int K, int M) { PDL_LAUNCH; PDL_WAIT;
+    constexpr int TB = tb(S6);
+    extern __shared__ __align__(16) uint8_t sm[]; __shared__ __align__(8) uint64_t bar[4];             // 0, 1: the stage has arrived; 2, 3: its place is free again
+    const int MB = gridDim.x, NB = gridDim.y, bid = blockIdx.x + blockIdx.y * MB, grp = bid / (8 * NB), fm = grp * 8, gm = min(8, MB - fm), rem = bid - grp * 8 * NB;
+    const int m0 = (fm + rem % gm) * 128, nb = rem / gm; int mi = 0; if (!MLP) while (mi + 1 < a.nm && nb >= a.m[mi + 1].b0) mi++;
+    const int tid = threadIdx.x, warp = tid >> 5, l = tid & 31, g = l >> 2, t = l & 3, wr = warp & 3, wc = warp >> 2;
+    const Mat& mt = a.m[MLP ? wr >> 1 : mi]; const uint32_t lo = mt.lo; const float gs = mt.g * 1024.f;
+    const int nk = K / 128, ntok = min(128, M - m0), rb = nb - a.m[mi].b0, n0 = rb * (MLP ? 64 : 128), N = a.m[mi].n;
+    const uint8_t* w = a.m[mi].w + (size_t)(rb >> 1) * nk * 8 * TB;
+    if (tid == 0) { for (int i = 0; i < 4; i++) asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(sadr(&bar[i])), "r"(8) : "memory"); asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory"); }
+    __syncthreads();
+    const uint8_t* xp = reinterpret_cast<const uint8_t*>(X) + (size_t)(m0 / 128) * nk * PX;
+    auto stage = [&](int q) {                                // threads 0-3 of the loading warp a quarter of the token rows each, 4-7 a weight tile each
+        if (l >= 8) return; uint8_t* b = sm + (q & 1) * BST; const uint32_t br = sadr(&bar[q & 1]); const int i = l & 3;
+        const uint8_t* src = l < 4 ? xp + (size_t)q * PX + i * (PX / 4) : w + ((size_t)q * 8 + (MLP ? (rb & 1) * 2 + (i & 1) + (i >> 1) * 4 : (rb & 1) * 4 + i)) * TB;
+        const uint32_t dst = sadr(b + (l < 4 ? i * (PX / 4) : PX + i * TB)), n = l < 4 ? PX / 4 : TB;
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(br), "r"(n) : "memory");
+        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" :: "r"(dst), "l"(src), "r"(n), "r"(br) : "memory"); };
+    float acc[2][8][4];
+#pragma unroll
+    for (int h = 0; h < 2; h++)
+#pragma unroll
+        for (int c = 0; c < 8; c++) acc[h][c][0] = acc[h][c][1] = acc[h][c][2] = acc[h][c][3] = 0.f;
+    auto wait = [](uint64_t* b, int phase) { asm volatile("{\n .reg .pred p;\n W1: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W1;\n}" :: "r"(sadr(b)), "r"(phase & 1) : "memory"); };
+    if (warp == 8) {
+#pragma unroll 1
+        for (int q = 0; q < nk; q++) { if (q > 1) wait(&bar[2 + (q & 1)], (q - 2) >> 1); stage(q); }
+        __syncthreads(); __syncthreads(); return; }
+#pragma unroll 1
+    for (int q = 0; q < nk; q++) {
+        wait(&bar[q & 1], q >> 1);
+        const uint8_t* b = sm + (q & 1) * BST; const uint8_t* xb = b + wc * 64 * PXS + t * 64; const uint8_t* wb = b + PX + wr * TB;
+        const uint4* cw = reinterpret_cast<const uint4*>(wb) + l; const uint8_t* sp = wb + 2048;
+        const uint2 s = S6 ? make_uint2(reinterpret_cast<const uint32_t*>(sp)[l], reinterpret_cast<const uint16_t*>(sp + 128)[l]) : reinterpret_cast<const uint2*>(sp)[l];
+        const uint4 cc[4] = {cw[0], cw[32], cw[64], cw[96]};
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            uint4 x[8];
+#pragma unroll
+            for (int c = 0; c < 8; c++) x[c] = *reinterpret_cast<const uint4*>(xb + (c * 8 + g) * PXS + j * 16);
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const uint32_t ca = reinterpret_cast<const uint32_t*>(&cc[2 * h])[j], cb = reinterpret_cast<const uint32_t*>(&cc[2 * h + 1])[j];
+                const __nv_bfloat162 sa = scale<S6>(s, 4 * h + (j >> 1), lo), sb = scale<S6>(s, 4 * h + 2 + (j >> 1), lo);
+                uint32_t A[2][4];
+                dec4(ca, sa, A[0][0], A[0][2]); dec4(ca >> 16, sa, A[1][0], A[1][2]); dec4(cb, sb, A[0][1], A[0][3]); dec4(cb >> 16, sb, A[1][1], A[1][3]);
+#pragma unroll
+                for (int c = 0; c < 8; c++) mma(acc[h][c], A[0][0], A[0][1], A[0][2], A[0][3], x[c].x, x[c].y);
+#pragma unroll
+                for (int c = 0; c < 8; c++) mma(acc[h][c], A[1][0], A[1][1], A[1][2], A[1][3], x[c].z, x[c].w);
+            }
+        }
+        if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bar[2 + (q & 1)])) : "memory");
+    }
+    __syncthreads();
+    bf16* y = reinterpret_cast<bf16*>(sm);                   // [token][128 + 8]
+#pragma unroll
+    for (int h = 0; h < 2; h++)
+#pragma unroll
+        for (int c = 0; c < 8; c++)
+#pragma unroll
+            for (int u = 0; u < 4; u++) y[(wc * 64 + c * 8 + 2 * t + (u & 1)) * (PXS / 2) + wr * 32 + h * 16 + g + 8 * (u >> 1)] = __float2bfloat16_rn(acc[h][c][u] * gs);
+    __syncthreads();
+    const int np = MLP ? 8 : 16, nr = min(np * 8, N - n0); bf16* Y = reinterpret_cast<bf16*>(a.m[mi].y);
+    for (int i = tid; i < ntok * np; i += 256) { const int tk = i / np, c = (i % np) * 8; if (c >= nr) continue;
+        const uint4* p = reinterpret_cast<const uint4*>(y + tk * (PXS / 2) + c); uint4 v = p[0];
+        if (MLP) { const uint4 up = p[8]; uint32_t* o = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+            for (int j = 0; j < 4; j++) { const float2 f = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&v)[j]), u = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&up)[j]);
+                const __nv_bfloat162 r = __floats2bfloat162_rn(rnd(f.x / (1.f + expf(-f.x))) * u.x, rnd(f.y / (1.f + expf(-f.y))) * u.y); o[j] = *reinterpret_cast<const uint32_t*>(&r); } }
+        // the activations go straight into the blocks that the next multiply reads
+        if (MLP) *reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(Y) + ((size_t)(m0 >> 7) * (N / 128) + (rb >> 1)) * PX + tk * PXS + ((rb & 1) * 64 + c) * 2) = v;
+        else *reinterpret_cast<uint4*>(Y + (size_t)(m0 + tk) * N + n0 + c) = v; }
+}
+#define BULK(NAME, S6, MLP) extern "C" __global__ void __launch_bounds__(288) NAME(const Args a, const bf16* X, int K, int M) { bulk<S6, MLP>(a, X, K, M); }
+BULK(gl_t32_wide, false, false) BULK(gl_t32s_wide, true, false) BULK(gl_t32m_wide, false, true) BULK(gl_t32ms_wide, true, true)
+
+#define PROMPTA(AB) extern "C" __global__ void __launch_bounds__(256) gl_t32_prompt_a##AB(const uint8_t* W, int rb, int t0, int lo, float gs, const bf16* X, bf16* Y, int N, int K, int M) { prompt<false, 0, AB>(W, rb, t0, lo, gs, X, Y, N, K, M); }
+PROMPTA(1) PROMPTA(2) PROMPTA(3) PROMPTA(4) PROMPTA(5) PROMPTA(6) PROMPTA(7) PROMPTA(8) PROMPTA(16) PROMPTA(32)

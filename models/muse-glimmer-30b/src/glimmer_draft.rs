@@ -173,7 +173,7 @@ impl Drafter {
             g.kp("qkv", || g.tm(&[(&l.q, self.q.ptr, false), (&l.k, self.k.ptr, false), (&l.v, self.v.ptr, false)], x, m))?;
             g.kp("prep", || g.l3(&kn.prep, (5, m, 1), 256, &mut args![self.q.ptr, self.k.ptr, self.v.ptr, 32i32, NKV as i32, l.qn, l.kn, 1f32, g.ifr.ptr, pos, slot, cap, self.kc[li].ptr, self.vc[li].ptr]))?;
             g.kp("attention", || g.l3(&kn.attn_d, (NKV, bs, ns as usize), 128, &mut args![self.q.ptr, self.kc[li].ptr, self.vc[li].ptr, pos, blk, NKV as i32, cap, WIN as i32, self.tmp.ptr]))?;
-            g.kp("red", || g.l3(&kn.red, (4, m, 1), 256, &mut args![self.tmp.ptr, ns, 32i32, z, self.ao.ptr, z]))?;
+            g.kp("red", || g.l3(&kn.red, (4, m, 1), 256, &mut args![self.tmp.ptr, ns, 32i32, z, self.ao.ptr, z, 0i32]))?;
             g.kp("o", || self.lin(g, &l.o, self.ao.ptr, x, m))?;
             conv(x, l.acb, 1, y)?;
             self.norm(g, y, r, l.n2, x2, m)?;
