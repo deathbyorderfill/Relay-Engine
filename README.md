@@ -28,7 +28,7 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 ## Promoted Models
 
 <p align="center">
-  <img src="docs/assets/spark-speed.png" alt="Bar charts of tokens per second on one DGX Spark. Code, one request: NemoChonk Nano 105, NemoChonk Flash 41, Qwen4 256, Muse Glimmer 100. Prose: 90, 33, 137, 47 to 59. Four requests at once: 164, not measured, 376, 307. Reading the prompt: 4,378, 1,065, 8,128, 1,238." width="900" />
+  <img src="docs/assets/spark-speed.png" alt="Bar charts of tokens per second on one DGX Spark. Code, one request: NemoChonk Nano 105, NemoChonk Flash 41, Qwen4 256, Muse Glimmer 100. Prose: 90, 33, 137, 47 to 59. Four requests at once: 164, not measured, 376, 307. Reading the prompt: 4,378, 1,065, 8,128, 1,522." width="900" />
 </p>
 
 ### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
@@ -92,7 +92,7 @@ Dense 52-layer model on its published NVFP4 weights (14.5 GB read per pass, noth
 | **Decode (`T=1.0`, 1 stream)** | **206 edit / 100 code / 101 math / 47–59 prose tok/s** |
 | **4-Stream Aggregate (GSM8K)** | **307 tok/s** *(2026-12-22: 202)* |
 | **Round timing (48 rows)** | **8 ms draft + 63–66 ms verify** *(60 ms at the memory's full rate)* |
-| **Prefill, served (3.5K / 28K / 90K prompt)** | **1,238 / 1,151 / 953 tok/s** |
+| **Prefill, served (3.5K / 28K / 90K prompt)** | **1,522 / 1,379 / 1,114 tok/s** |
 | **GSM8K-300 (greedy, low effort)** | **297/300 (99.0%)** |
 | **Parity** | **4,500/4,500 tokens identical to plain decoding** (`T=0`, `0.6` and `1`) |
 

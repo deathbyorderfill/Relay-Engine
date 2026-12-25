@@ -46,20 +46,20 @@ At temperature 1 the two versions draw their random numbers in different ways: t
 | Four requests at once | GSM8K 307 tok/s in all (2026-12-22: 202), eight mixed requests 193 |
 | One round, 48 rows | draft 8 ms + verify 63-66 ms (2026-12-22, 24 rows: 11 ms + 75-79 ms) |
 
-| Prompt | 2026-12-22 | Now |
+| Prompt, served | Before | Now |
 |---|---:|---:|
-| 916 tokens | 1,142 tok/s | 1,154 tok/s |
-| 3,469 tokens | 1,216 | 1,238 |
-| 6,549 tokens | 1,215 | 1,231 |
-| 27,768 tokens | 1,135 | 1,151 |
-| 90,163 tokens | 947 | 953 |
+| 916 tokens | 1,184 tok/s | 1,452 tok/s |
+| 3,469 tokens | 1,254 | 1,522 |
+| 6,549 tokens | 1,248 | 1,505 |
+| 27,768 tokens | 1,167 | 1,379 |
+| 90,163 tokens | 959 | 1,114 |
 
 | Gate | Result |
 |---|---|
 | Drafted = plain decoding, same seed, temperatures 0, 0.6 and 1 | 4,500 of 4,500 tokens on 6 prompts |
 | Rows of random draft trees over 1-4 requests against plain decoding (`glimmer-exact`) | 89 of 89 bit-identical |
 | Four requests at once against each alone, temperatures 0, 0.6 and 1 | 24 of 24 texts identical |
-| GSM8K-300, greedy, low effort | 297/300 = 99.0 % (2026-12-22: 297/300) |
+| GSM8K-300, greedy, low effort | 296/300 = 98.7 % (before: 296 and 297 in two runs) |
 | Loss on 12,252 tokens of repository text | 0.7120, top-1 83.77 % (2026-12-22: 0.7126, 83.79 %) |
 | Against the NumPy reference (`ref/glimmer_ref.py`) | 128 tokens one by one: top-1 124/128, mean KL 1.1e-3 (2026-12-22: 124/128, 0.9e-3) |
 | Needles at 2k-103k tokens, tool loop (`eval/gates.py`) | all found; 6/6 runs fixed the bugs, no repeated calls |
@@ -108,15 +108,19 @@ Limits: prose is hard to predict, so it stays below agent work. More rows do not
 
 ## Prompts
 
-Passes of 224 rows and more use `gl_t32_prompt` (128 x 128 tiles, weights decoded exactly to BF16) and `gl_attn_t16` (16 rows per attention block);
-shorter ones run on the decode kernels, which are faster there.
+Passes of 65 rows and more use `gl_t32_bulk` (128 weight rows x 128 tokens per block, weights decoded exactly to BF16) and `gl_attn_t16` (16 rows per
+attention block). What held the multiply back was copying the activations into shared memory in 16-byte pieces, which shares its way in with the warps' own
+loads. Now a ninth warp has the copy engine fetch a stage in eight large copies. For that the activations lie in blocks (`blocked()` in `glimmer.cu`), written
+that way by the kernels before. Gate, up and silu(gate) * up are one launch, and so are q, k, v and g. 77 -> 90 TFLOPS; passes of 1,024 rows give the same
+bits as before on 26,000 tokens; passes of 100 and 200 rows differ by rounding (loss -0.0004 on average, within noise).
+Tried without gain: blocks of 256 weight rows (register spills), one bulk copy per token row (28-60 TFLOPS). The drafter's own prompt part still uses `gl_t32_prompt`.
 
 All matrices take 16-bit inputs. Meta trained the MLP for 4-bit inputs, which the chip multiplies three times faster, but they cost quality. Rounding tested
-in prompt passes only (`glimmer-pfcheck`, 12k + 14k tokens, loss against 16-bit inputs, mean of both texts):
+in prompt passes only (lab state 0c28ed1, 12k + 14k tokens, loss against 16-bit inputs, mean of both texts):
 
-| MLP in prompts | Loss | Multiply, 1,024 rows (`glimmer-gemm8`) |
+| MLP in prompts | Loss | Multiply, 1,024 rows |
 |---|---:|---:|
-| 16-bit inputs (in use) | - | 77 TFLOPS |
+| 16-bit inputs (in use) | - | 90 TFLOPS (77 before) |
 | FP8 inputs and weights | +0.0002 +- 0.0006 | 100-108 TFLOPS |
 | NVFP4 inputs | +0.0041 +- 0.0013 | 237 TFLOPS |
 

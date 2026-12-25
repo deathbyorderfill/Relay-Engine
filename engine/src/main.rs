@@ -352,7 +352,6 @@ fn main() {
         "glimmer-pfbench" => glimmer::cli_pfbench(&a[2], &a[3], a[4].parse().expect("rows per pass"), &a[5].split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()),
         "glimmer-pfcheck" => glimmer::cli_pfcheck(&a[2], &a[3], &a[4], a.get(5).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX)),
         "glimmer-pfexact" => glimmer::cli_pfexact(&a[2], &a[3]),
-        "glimmer-gemm8" => glimmer::cli_gemm8(&a[2], a.get(3).and_then(|x| x.parse().ok()).unwrap_or(1024)),
         "glimmer-draftpass" => glimmer_draft::cli_draftpass(&a[2], &a[3], a[4].parse().unwrap()),
         "glimmer-look" => glimmer_make::cli_make(&a[2], &a[3], &a[4..]),
         "glimmer-gemm" => glimmer::cli_gemm(&a[2], &a[3]),

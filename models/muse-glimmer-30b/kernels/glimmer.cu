@@ -195,55 +195,6 @@ extern "C" __global__ void __launch_bounds__(256) gl_add_norm(const bf16* Y, con
     for (int k = 0; k < 26; k++) xr[t + 256 * k] = F2B(v[k]);
 }
 
-// SwiGLU: act = silu(G * gs) * (U * gs); coalesced uint4 path when snap == 0, exact snap16 when snap != 0. grid M x 1024
-extern "C" __global__ void __launch_bounds__(1024) gl_swiglu(const bf16* __restrict__ G, const bf16* __restrict__ U, const float* __restrict__ gs,
-        int snap, float* __restrict__ rs, bf16* __restrict__ A) { PDL_ENTRY
-    const size_t r = blockIdx.x; const int t = threadIdx.x;
-    const float sc = gs ? gs[r] : 1.f;
-    if (!snap) {
-        constexpr int NV = GI / 8; // 2496 uint4s -> 3 iters/thread!
-        const uint4* gv = reinterpret_cast<const uint4*>(G + r * GI);
-        const uint4* uv = reinterpret_cast<const uint4*>(U + r * GI);
-        uint4* av = reinterpret_cast<uint4*>(A + r * GI);
-#pragma unroll
-        for (int k = 0; k < 3; k++) {
-            const int idx = t + 1024 * k;
-            if (idx < NV) {
-                const uint4 gq = gv[idx], uq = uv[idx];
-                const uint32_t gu[4] = {gq.x, gq.y, gq.z, gq.w};
-                const uint32_t uu[4] = {uq.x, uq.y, uq.z, uq.w};
-                uint32_t out[4];
-#pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gu[j]));
-                    const float2 uf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uu[j]));
-                    const float g0 = RND(gf.x * sc), u0 = RND(uf.x * sc);
-                    const float g1 = RND(gf.y * sc), u1 = RND(uf.y * sc);
-                    const __nv_bfloat162 ab = __floats2bfloat162_rn(RND(g0 / (1.f + expf(-g0))) * u0, RND(g1 / (1.f + expf(-g1))) * u1);
-                    out[j] = *reinterpret_cast<const uint32_t*>(&ab);
-                }
-                av[idx] = make_uint4(out[0], out[1], out[2], out[3]);
-            }
-        }
-        return;
-    }
-    float v[20]; float am = 0.f;
-#pragma unroll
-    for (int k = 0; k < 20; k++) {
-        const int d = t + 1024 * k; v[k] = 0.f;
-        if (d < GI) {
-            const float g = RND(B2F(G[r * GI + d]) * sc), u = RND(B2F(U[r * GI + d]) * sc);
-            v[k] = RND(RND(g / (1.f + expf(-g))) * u); am = fmaxf(am, fabsf(v[k]));
-        }
-    }
-    const float g = fmaxf(blk_red(am, true), 1e-12f) / 2688.f, gi = 1.f / g;
-    if (t == 0) rs[r] = g;
-#pragma unroll
-    for (int k = 0; k < 20; k++) v[k] = snap16(v[k] * gi);
-#pragma unroll
-    for (int k = 0; k < 20; k++) { const int d = t + 1024 * k; if (d < GI) A[r * GI + d] = F2B(v[k]); }
-}
-
 // Q/K RMS norm (per head; optional gains Qn/Kn; Q also * qs), RoPE when inv_freq is given, K/V into the slot's cache at pos & (cap-1).
 // One warp per head: heads 0..nq-1 are queries (in place), nq..nq+nkv-1 the KV heads. grid ((nq + nkv + 7) / 8, M) x 256
 extern "C" __global__ void __launch_bounds__(256) gl_attn_prep(bf16* __restrict__ Q, const bf16* __restrict__ K, const bf16* __restrict__ V, int nq, int nkv,

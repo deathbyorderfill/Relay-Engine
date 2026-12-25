@@ -24,7 +24,9 @@ pub const NC: usize = 1024;
 pub const DROWS: usize = 128;
 const RING: usize = 8;
 /// Rows from which a pass runs on the prompt kernels (GLIMMER_BIG): below this the 128-token tiles of the prompt kernels are too empty to pay off (measured crossover: 192-256 rows)
-const PF_MIN: usize = 224;
+const PF_MIN: usize = 65;
+/// ... and the same for matrices whose inputs lie row by row (the drafter's)
+const ROWS_MIN: usize = 224;
 
 pub fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
 pub fn soft(x: f32) -> f32 { CAP * (x * MUL / CAP).tanh() }
@@ -56,7 +58,7 @@ impl Att {
 /// Most rows of a decode pass of the tile kernels
 pub const TROWS: usize = 64;
 /// The tile kernels: weights regrouped at load time (same codes and scales, other order), one launch for several matrices with one input.
-pub struct Tk { _m: Module, pack: Func, span: Func, dec: [[Func; 8]; 2], mlp: [[Func; 8]; 2], prompt: [Func; 6], wide: [Func; 4], round: Cell<usize>, b16: [Func; 3], b16_pack: Func, part: DBuf, cnt: DBuf, pub count: Cell<u64>, pub dead: Cell<(u64, usize)> }
+pub struct Tk { _m: Module, pack: Func, span: Func, dec: [[Func; 8]; 2], mlp: [[Func; 8]; 2], prompt: [Func; 2], bulk: [Func; 4], b16: [Func; 3], b16_pack: Func, part: DBuf, cnt: DBuf, pub count: Cell<u64>, pub dead: Cell<(u64, usize)> }
 /// A helper block that comes late leaves out what the kernel at work asks for itself: this many lines after the last counted one
 const LEAD: u32 = (2600 << 10) / 128;
 /// Most rows of a pass with a helper beside it: the kernels for more rows take all registers of an SM, so that they and the helper would wait for each other.
@@ -84,7 +86,7 @@ impl Ahead {
         self.base.set(self.base.get().wrapping_add(self.weights).wrapping_add(if self.kv { kv as u32 } else { 0 })); Ok(())
     }
 }
-const WSM: i32 = 2 * (128 * 272 + 4 * 2304);
+const BSM: i32 = 2 * (128 * 272 + 4 * 2304);
 const PSM: i32 = 2 * (4 * 2304 + 128 * 272);
 #[repr(C)] #[derive(Clone, Copy, Default)] struct TMat { w: u64, y: u64, g: f32, n: i32, b0: i32, f32_: i32, lo: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct TArgs { m: [TMat; 4], nm: i32, n: i32, used: u64, part: u64, cnt: u64, dead: u64, dn: i32, pad: i32 }
@@ -107,12 +109,12 @@ fn ct(m: usize, s6: usize, mlp: bool) -> usize { let c = (m - 1) / 8; if (2..4).
 impl Tk {
     fn load() -> R<Tk> {
         let m = Module::load_wide(cuda::cubin("glimmer_t32"))?; let f = |p: &str| -> R<[Func; 8]> { let v: Vec<Func> = (1..9).map(|i| m.func(&format!("gl_{p}_c{}", if i == 3 { 4 } else { i }))).collect::<Result<_, _>>()?; Ok(std::array::from_fn(|i| v[i])) };
-        let prompt = [m.func("gl_t32_prompt")?, m.func("gl_t32s_prompt")?, m.func("gl_t32_prompt_r2")?, m.func("gl_t32s_prompt_r2")?, m.func("gl_t32_prompt_r3")?, m.func("gl_t32s_prompt_r3")?]; for p in &prompt { p.set_max_dyn_smem(PSM)?; }
-        let wide = [m.func("gl_t32_wide")?, m.func("gl_t32s_wide")?, m.func("gl_t32m_wide")?, m.func("gl_t32ms_wide")?]; for w in &wide { w.set_max_dyn_smem(WSM)?; }
+        let prompt = [m.func("gl_t32_prompt")?, m.func("gl_t32s_prompt")?]; for p in &prompt { p.set_max_dyn_smem(PSM)?; }
+        let bulk = [m.func("gl_t32_bulk")?, m.func("gl_t32s_bulk")?, m.func("gl_t32m_bulk")?, m.func("gl_t32ms_bulk")?]; for w in &bulk { w.set_max_dyn_smem(BSM)?; }
         let (dec, mlp) = ([f("t32e")?, f("t32se")?], [f("t32me")?, f("t32mse")?]); for k in dec.iter().chain(&mlp).flatten() { k.set_max_dyn_smem(8 * 6144 + 16400)?; }
-        Ok(Tk { pack: m.func("gl_t32_pack")?, span: m.func("gl_t32_span")?, dec, mlp, prompt, wide,
+        Ok(Tk { pack: m.func("gl_t32_pack")?, span: m.func("gl_t32_span")?, dec, mlp, prompt, bulk,
             b16: { let k = [m.func("gl_b16_c2")?, m.func("gl_b16_c4")?, m.func("gl_b16_c8")?]; for k in &k { k.set_max_dyn_smem(8 * 3072 + 8208)?; } k }, b16_pack: m.func("gl_b16_pack")?,
-            part: DBuf::new(96 * 2 * 8 * 4096)?, cnt: { let c = DBuf::new(4096)?; c.zero()?; c }, count: Cell::new(0), round: Cell::new(0), dead: Cell::new((0, 0)), _m: m })
+            part: DBuf::new(96 * 2 * 8 * 4096)?, cnt: { let c = DBuf::new(4096)?; c.zero()?; c }, count: Cell::new(0), dead: Cell::new((0, 0)), _m: m })
     }
     /// Regroup matrices that run in one launch: one after the other in one buffer, all with the same scale format. `pair`: gate and up of an MLP, which share their groups.
     pub fn regroup(&self, l: &mut [&mut Lin], pair: bool, s: &Stream) -> R<Vec<DBuf>> {
@@ -138,7 +140,7 @@ impl Tk {
     pub fn mm(&self, mats: &[(&Lin, u64, bool)], x: u64, m: usize, big: bool, s: &Stream) -> R<()> {
         let (k, s6) = (mats[0].0.k, (mats[0].0.lo >= 0) as usize);
         if big { for (l, y, f) in mats { assert!(!f && l.t != 0);
-            unsafe { self.prompt[(l.lo >= 0) as usize + 2 * self.round.get()].launch((((m + 127) / 128) as u32, ((l.n + 127) / 128) as u32, 1), (256, 1, 1), PSM as u32, s.s, &mut args![l.t, l.rb as i32, l.t0 as i32, l.lo, l.g, x, *y, l.n as i32, k as i32, m as i32])?; } } return Ok(()); }
+            unsafe { self.prompt[(l.lo >= 0) as usize].launch((((m + 127) / 128) as u32, ((l.n + 127) / 128) as u32, 1), (256, 1, 1), PSM as u32, s.s, &mut args![l.t, l.rb as i32, l.t0 as i32, l.lo, l.g, x, *y, l.n as i32, k as i32, m as i32])?; } } return Ok(()); }
         let ((rows, cols, bytes), b16) = (unit(mats[0].0), mats[0].0.fmt == BF16);
         for m0 in (0..m).step_by(TROWS) { let mm = (m - m0).min(TROWS);
             let (mut a, mut b0) = (TArgs { m: [TMat::default(); 4], nm: mats.len() as i32, n: (mats.iter().map(|q| rblocks(q.0)).sum::<usize>() * (k / cols)) as i32, used: self.count.get(), part: self.part.ptr, cnt: self.cnt.ptr, dead: self.dead.get().0, dn: self.dead.get().1 as i32, pad: 0 }, 0);
@@ -150,12 +152,12 @@ impl Tk {
             else { let c = ct(mm, s6, false); arg(&self.dec[s6][c], runs(a.n as usize), (c + 1) * 6144 + 16400)?; } }
         Ok(())
     }
-    /// Prompt passes of any length: up to 4 matrices in one launch (bf16 output), or gate and up of an MLP, whose outputs are both `act`
-    pub fn wide(&self, mats: &[(&Lin, u64)], mlp: bool, x: u64, m: usize, s: &Stream) -> R<()> {
+    /// Prompt passes, from x in blocks (glimmer.cu, blocked()): up to 4 matrices in one launch (bf16 rows out), or gate and up of an MLP: silu(gate x) * (up x) in blocks
+    pub fn bulk(&self, mats: &[(&Lin, u64)], mlp: bool, x: u64, m: usize, s: &Stream) -> R<()> {
         let (k, s6) = (mats[0].0.k, mats[0].0.lo >= 0); let (mut a, mut b0) = (TArgs { m: [TMat::default(); 4], nm: mats.len() as i32, n: 0, used: 0, part: 0, cnt: 0, dead: 0, dn: 0, pad: 0 }, 0);
         for (i, (l, y)) in mats.iter().enumerate() { assert!(l.t != 0 && l.k == k && (l.lo >= 0) == s6 && l.rb == if mlp { 128 } else { 256 }); a.m[i] = TMat { w: l.t, y: *y, g: l.g, n: l.n as i32, b0, f32_: 0, lo: l.lo.max(0), pad: 0 }; if !mlp { b0 += 2 * rblocks(l) as i32; } }
         if mlp { assert!(mats.len() == 2 && mats[0].0.t == mats[1].0.t && mats[1].0.t0 == 4); b0 = 2 * rblocks(mats[0].0) as i32; }
-        unsafe { self.wide[s6 as usize + 2 * mlp as usize].launch((m.div_ceil(128) as u32, b0 as u32, 1), (288, 1, 1), WSM as u32, s.s, &mut args![a, x, k as i32, m as i32])?; } Ok(())
+        unsafe { self.bulk[s6 as usize + 2 * mlp as usize].launch((m.div_ceil(128) as u32, b0 as u32, 1), (288, 1, 1), BSM as u32, s.s, &mut args![a, x, k as i32, m as i32])?; } Ok(())
     }
     /// act = silu(gate x) * (up x) of two matrices that share their groups, at most 64 rows
     pub fn mlp(&self, gate: &Lin, up: &Lin, x: u64, act: u64, m: usize, s: &Stream) -> R<()> {
@@ -186,7 +188,7 @@ impl Meta {
     pub fn col(&self, c: usize) -> u64 { self.d.ptr + (c * self.cap * 4) as u64 }
 }
 
-pub struct K { _m: Module, pub embed: Func, pub add_norm: Func, pub swiglu: Func, pub prep: Func, pub attn_t: Func, attn_t16: Func, pub attn_d: Func, compact: Func, pub red: Func, pub cands: Func, pub copy: Func, pub conv: Func, pub gather_fp4: Func }
+pub struct K { _m: Module, pub embed: Func, pub add_norm: Func, pub prep: Func, pub attn_t: Func, attn_t16: Func, pub attn_d: Func, compact: Func, pub red: Func, pub cands: Func, pub copy: Func, pub conv: Func, pub gather_fp4: Func }
 struct Layer { n_in: u64, n_pa: u64, n_pf: u64, n_po: u64, q: Lin, k: Lin, v: Lin, g: Lin, o: Lin, gate: Lin, up: Lin, down: Lin }
 
 /// `rows` attention blocks: runs of consecutive rows of one slot, at most `max` each: (first row, rows, slot, noncausal end)
@@ -206,13 +208,13 @@ pub struct Glimmer {
     pub dir: String,
     w: RefCell<Weights>, _tiles: Vec<DBuf>, pub ahead: Option<Ahead>, pub tk: Tk, att: Att, pub kn: K, pub s: Stream, layers: Vec<Layer>, pub embed: Lin, pub head: Lin, norm: u64, pub ifr: DBuf,
     kc: Vec<DBuf>, vc: Vec<DBuf>, pub cap: usize, pub mmax: usize, pub nslot: usize,
-    pub x: DBuf, r: DBuf, y: DBuf, q: DBuf, k: DBuf, v: DBuf, g: DBuf, ao: DBuf, pub tmp: DBuf, mg: DBuf, mu: DBuf, act: DBuf,
+    pub x: DBuf, r: DBuf, y: DBuf, q: DBuf, k: DBuf, v: DBuf, g: DBuf, ao: DBuf, pub tmp: DBuf, act: DBuf,
     pub cat: DBuf, hx: DBuf, pub logits: DBuf, lrows: usize, c_cnt: DBuf, c_z: DBuf, c_ids: DBuf, c_val: DBuf, h_c: Pinned,
     mp: Meta, md: Meta, mm: Meta, bufs: DBuf, graphs: RefCell<HashMap<(usize, usize, usize), Graph>>, pub use_graph: bool,
     /// debug: residual after each half layer, host copies
     pub trace: RefCell<Option<Vec<Vec<u16>>>>,
     /// passes of at least this many rows run on the prompt kernels
-    pub big_min: usize, pub test: usize, rs: DBuf,
+    pub big_min: usize,
     /// GLIMMER_KPROF=1: time of every kernel of a prompt pass on its own, by name
     pub kprof: bool, pub kms: RefCell<HashMap<&'static str, (f64, usize)>>,
 }
@@ -241,7 +243,7 @@ impl Glimmer {
         let w = Weights::load_split(&v, &|n| (n.starts_with("model.language_model.") || n.starts_with("lm_head.")) && !n.ends_with("input_scale") && !mat(n), &|n| n == "lm_head.weight" || n == "lm_head.weight_scale", true, false)?;
         let m = Module::load_wide(cuda::cubin("glimmer"))?;
         let f = |n: &str| m.func(n);
-        let kn = K { embed: f("gl_embed")?, add_norm: f("gl_add_norm")?, swiglu: f("gl_swiglu")?, prep: f("gl_attn_prep")?, attn_t: f("gl_attn_t8")?, attn_t16: f("gl_attn_t16")?, attn_d: f("gl_attn_d16")?, compact: f("gl_compact")?,
+        let kn = K { embed: f("gl_embed")?, add_norm: f("gl_add_norm")?, prep: f("gl_attn_prep")?, attn_t: f("gl_attn_t8")?, attn_t16: f("gl_attn_t16")?, attn_d: f("gl_attn_d16")?, compact: f("gl_compact")?,
                      red: f("gl_attn_red")?, cands: f("gl_cands")?, copy: f("gl_copy")?, conv: f("gl_conv")?, gather_fp4: f("gl_gather_fp4")?, _m: m };
         let p = "model.language_model.";
         let (tk, s0, mut tiles, t0) = (Tk::load()?, Stream::new()?, vec![], std::time::Instant::now());
@@ -274,10 +276,10 @@ impl Glimmer {
             r.add(&[&head]); Some(Ahead::new(r, if kv { cap } else { 0 }, None)?) } else { None };
         Ok(Glimmer { ahead, dir: dir.to_string(), s: Stream::new()?, kn, layers, embed, head, norm, ifr, kc, vc, cap, mmax, nslot,
             x: b((mmax + 127) / 128 * D * 272)?, r: b(mmax * D * 2)?, y: b(mmax * D * 2)?, q: b(mmax * 8192)?, k: b(mmax * 512)?, v: b(mmax * 512)?, g: b(mmax * 8192)?, ao: b((mmax + 127) / 128 * 4096 * 272)?,
-            tmp: b((64 << 20).max(mmax * 32 * 528 * 2))?, mg: b(mmax * I * 2)?, mu: b(mmax * I * 2)?, act: b((mmax + 127) / 128 * I * 272)?, cat: b(mmax * D * 10)?,
+            tmp: b((64 << 20).max(mmax * 32 * 528 * 2))?, act: b((mmax + 127) / 128 * I * 272)?, cat: b(mmax * D * 10)?,
             hx: b(lrows * D * 2)?, logits: b(lrows * VOCAB * 4)?, lrows, c_cnt: b(lrows * 4)?, c_z: b(lrows * 4)?, c_ids: b(lrows * NC * 4)?, c_val: b(lrows * NC * 4)?,
             h_c: Pinned::new(lrows * (8 + NC * 8))?, mp: Meta::new(mmax, 8)?, md: Meta::new(DROWS, 22)?, mm: Meta::new(16, 4 + DEEP)?, bufs, graphs: RefCell::new(HashMap::new()),
-            use_graph: env_usize("FERRITE_GRAPH", 1) != 0, trace: RefCell::new(None), big_min: env_usize("GLIMMER_BIG", PF_MIN), test: 0, rs: b(131072)?, kprof: env_usize("GLIMMER_KPROF", 0) != 0, kms: Default::default(), w: RefCell::new(w), _tiles: tiles, tk, att: Att::load()? })
+            use_graph: env_usize("FERRITE_GRAPH", 1) != 0, trace: RefCell::new(None), big_min: env_usize("GLIMMER_BIG", PF_MIN), kprof: env_usize("GLIMMER_KPROF", 0) != 0, kms: Default::default(), w: RefCell::new(w), _tiles: tiles, tk, att: Att::load()? })
     }
 
     pub fn l1(&self, f: &Func, g: usize, b: u32, a: &mut [*mut std::ffi::c_void]) -> R<()> { self.l3(f, (g, 1, 1), b, a) }
@@ -295,26 +297,22 @@ impl Glimmer {
     /// Parts of the keys per head in the attention of longer prompt passes and of the drafter
     pub fn n_split(nblk: usize, nkv: usize) -> i32 { (96 / (nblk * nkv)).clamp(1, 48) as i32 }
     fn big(&self, m: usize) -> bool { m >= self.big_min }
-    pub fn tm(&self, mats: &[(&Lin, u64, bool)], x: u64, m: usize) -> R<()> { self.tk.mm(mats, x, m, self.big(m), &self.s) }
+    pub fn tm(&self, mats: &[(&Lin, u64, bool)], x: u64, m: usize) -> R<()> { self.tk.mm(mats, x, m, m >= ROWS_MIN && mats.iter().all(|a| !a.2), &self.s) }
     fn tr(&self, m: usize) -> R<()> { if let Some(t) = self.trace.borrow_mut().as_mut() { self.s.sync()?; t.push(self.r.download::<u16>(m * D)?); } Ok(()) }
 
     fn body(&self, m: usize, nblk: usize, mt: &Meta, tree: bool) -> R<()> {
         let (tok, pos, slot, blk) = (mt.col(0), mt.col(1), mt.col(2), mt.col(4));
         let (kn, cap, z) = (&self.kn, self.cap as i32, 0u64);
-        let wide = self.big(m);
+        let wide = !tree && self.big(m); let form = if wide { 2i32 } else { 0 };           // wide: x, ao and act in blocks
         let (x, r, y) = (self.x.ptr, self.r.ptr, self.y.ptr);
         self.kp("embed", || self.l1(&kn.embed, m, 256, &mut args![self.embed.w, self.embed.ws, self.embed.g, tok, 1i32, 1e-5f32, r]))?;
         if tree { self.kp("rope", || self.l1(&self.att.rope, m, 64, &mut args![pos, self.ifr.ptr, self.att.tab.ptr]))?; }
         let mut prev = (0u64, 0u64);             // y, its post norm
-        // quality tests of prompt passes: 1 = MLP inputs in FP8, 2 = MLP inputs and weights, 3 = the same in all matrices, 4 = MLP inputs in NVFP4
-        let test = if wide { self.test } else { 0 }; let (snap, rs1, rs2) = if test == 4 { (1i32, self.rs.ptr, self.rs.ptr + 65536) } else { (0, z, z) };
-        let (rmlp, rall) = match test { 1 => (1, 0), 2 => (2, 0), 3 => (2, 2), _ => (0, 0) }; self.tk.round.set(rall);
-        let new = wide && test == 0; let snap = if new { 2 } else { snap };           // the inputs of the matrices in blocks
         let dead = if tree { (self.act.ptr, self.ao.ptr) } else { (z, z) };     // inputs of down and o: done with once the next norm runs
         for (li, l) in self.layers.iter().enumerate() {
-            self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![prev.0, if li > 0 { rs2 } else { z }, r, prev.1, 1e-8f32, l.n_in, 1e-5f32, 1i32, if new { 2i32 } else { 0 }, z, x, if li > 0 { dead.0 } else { z }, (I * 2) as i32]))?;
+            self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![prev.0, z, r, prev.1, 1e-8f32, l.n_in, 1e-5f32, 1i32, form, z, x, if li > 0 { dead.0 } else { z }, (I * 2) as i32]))?;
             if li > 0 { self.tr(m)?; self.tap(li - 1, m)?; }
-            self.kp("gemm qkvg", || if new { self.tk.wide(&[(&l.q, self.q.ptr), (&l.k, self.k.ptr), (&l.v, self.v.ptr), (&l.g, self.g.ptr)], false, x, m, &self.s) } else { self.tm(&[(&l.q, self.q.ptr, false), (&l.k, self.k.ptr, false), (&l.v, self.v.ptr, false), (&l.g, self.g.ptr, false)], x, m) })?;
+            self.kp("gemm qkvg", || if wide { self.tk.bulk(&[(&l.q, self.q.ptr), (&l.k, self.k.ptr), (&l.v, self.v.ptr), (&l.g, self.g.ptr)], false, x, m, &self.s) } else { self.tm(&[(&l.q, self.q.ptr, false), (&l.k, self.k.ptr, false), (&l.v, self.v.ptr, false), (&l.g, self.g.ptr, false)], x, m) })?;
             // (short prompt passes: one count for all of them)
             let glob = li % 4 == 3; let ns = if tree { NS as i32 } else if nblk <= 8 { if glob { 24 } else { 8 } } else { Self::n_split(nblk, 2) };
             let (ifr, win, name) = if glob { (0u64, 0i32, "attn global") } else { (self.ifr.ptr, WIN as i32, "attn window") };
@@ -325,20 +323,16 @@ impl Glimmer {
                 self.kp("prep", || self.l3(&kn.prep, (5, m, 1), 256, &mut args![self.q.ptr, self.k.ptr, self.v.ptr, 32i32, 2i32, z, z, 3.87f32, ifr, pos, slot, cap, self.kc[li].ptr, self.vc[li].ptr]))?;
                 self.kp(name, || self.l3(if wide { &kn.attn_t16 } else { &kn.attn_t }, (2, nblk, ns as usize), if wide { 512 } else { 256 }, &mut args![self.q.ptr, self.kc[li].ptr, self.vc[li].ptr, pos, blk, 2i32, cap, win, self.tmp.ptr]))?;
             }
-            self.kp("red", || self.l3(&kn.red, (4, m, 1), 256, &mut args![self.tmp.ptr, ns, 32i32, self.g.ptr, self.ao.ptr, if tree { self.q.ptr } else { 0 }, new as i32]))?;
-            self.kp("gemm o", || if new { self.tk.wide(&[(&l.o, y)], false, self.ao.ptr, m, &self.s) } else { self.tm(&[(&l.o, y, false)], self.ao.ptr, m) })?;
-            self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![y, z, r, l.n_pa, 1e-8f32, l.n_pf, 1e-5f32, 1i32, snap, rs1, x, dead.1, 8192i32]))?;
+            self.kp("red", || self.l3(&kn.red, (4, m, 1), 256, &mut args![self.tmp.ptr, ns, 32i32, self.g.ptr, self.ao.ptr, if tree { self.q.ptr } else { 0 }, wide as i32]))?;
+            self.kp("gemm o", || if wide { self.tk.bulk(&[(&l.o, y)], false, self.ao.ptr, m, &self.s) } else { self.tm(&[(&l.o, y, false)], self.ao.ptr, m) })?;
+            self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![y, z, r, l.n_pa, 1e-8f32, l.n_pf, 1e-5f32, 1i32, form, z, x, dead.1, 8192i32]))?;
             self.tr(m)?;
-            self.tk.round.set(rmlp);
-            if new { self.kp("mlp", || self.tk.wide(&[(&l.gate, self.act.ptr), (&l.up, self.act.ptr)], true, x, m, &self.s))?; }
-            else if self.big(m) {
-                self.kp("gemm gate+up", || self.tm(&[(&l.gate, self.mg.ptr, false), (&l.up, self.mu.ptr, false)], x, m))?;
-                self.kp("swiglu", || self.l1(&kn.swiglu, m, 1024, &mut args![self.mg.ptr, self.mu.ptr, rs1, snap, rs2, self.act.ptr]))?;
+            if wide { self.kp("mlp", || self.tk.bulk(&[(&l.gate, self.act.ptr), (&l.up, self.act.ptr)], true, x, m, &self.s))?;
             } else { self.kp("mlp", || { for a in (0..m).step_by(TROWS) { self.tk.mlp(&l.gate, &l.up, x + (a * D * 2) as u64, self.act.ptr + (a * I * 2) as u64, (m - a).min(TROWS), &self.s)?; } Ok(()) })?; }
-            if tree { self.tk.dead.set((x, m * D * 2 / 128)); } let d = self.kp("gemm down", || if new { self.tk.wide(&[(&l.down, y)], false, self.act.ptr, m, &self.s) } else { self.tm(&[(&l.down, y, false)], self.act.ptr, m) }); self.tk.dead.set((0, 0)); self.tk.round.set(rall); d?;
+            if tree { self.tk.dead.set((x, m * D * 2 / 128)); } let d = self.kp("gemm down", || if wide { self.tk.bulk(&[(&l.down, y)], false, self.act.ptr, m, &self.s) } else { self.tm(&[(&l.down, y, false)], self.act.ptr, m) }); self.tk.dead.set((0, 0)); d?;
             prev = (y, l.n_po);
         }
-        self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![prev.0, rs2, r, prev.1, 1e-8f32, self.norm, 1e-5f32, 0i32, 0i32, z, x, dead.0, (I * 2) as i32]))?;
+        self.kp("add_norm", || self.l1(&kn.add_norm, m, 256, &mut args![prev.0, z, r, prev.1, 1e-8f32, self.norm, 1e-5f32, 0i32, 0i32, z, x, dead.0, (I * 2) as i32]))?;
         self.tr(m)
     }
     fn tap(&self, li: usize, m: usize) -> R<()> {
@@ -541,7 +535,7 @@ pub fn cli_gemm(dir: &str, ms: &str) -> R<()> {
                 for l in &g.layers { match name {
                     "qkvg" => { g.tm(&[(&l.q, g.q.ptr, false), (&l.k, g.k.ptr, false), (&l.v, g.v.ptr, false), (&l.g, g.g.ptr, false)], x, m)?; b += by(&l.q) + by(&l.k) + by(&l.v) + by(&l.g); }
                     "o" => { g.tm(&[(&l.o, g.y.ptr, false)], x, m)?; b += by(&l.o); }
-                    "gate+up" => { g.tk.mlp(&l.gate, &l.up, x, g.mg.ptr, m, &g.s)?; b += by(&l.up); }
+                    "gate+up" => { g.tk.mlp(&l.gate, &l.up, x, g.tmp.ptr, m, &g.s)?; b += by(&l.up); }
                     "down" => { g.tm(&[(&l.down, g.y.ptr, false)], x, m)?; b += by(&l.down); }
                     _ => { if b > 4e9 { break; } g.head_mm(x, g.logits.ptr, m)?; b += by(&g.head); } } }
                 g.s.sync()?; best = best.min(t0.elapsed().as_secs_f64()); }
@@ -571,16 +565,16 @@ pub fn cli_pfbench(dir: &str, ids: &str, mmax: usize, lens: &[usize]) -> R<()> {
 /// prompt kernels; differences are paired with the first
 pub fn cli_pfcheck(dir: &str, ids: &str, sets: &str, tokens: usize) -> R<()> {
     let _d = cuda::Device::open(0)?; let mut ids = read_ids(ids)?; ids.truncate(tokens); let n = ids.len();
-    let sets: Vec<(usize, usize, usize)> = sets.split(',').map(|x| { let v: Vec<usize> = x.split(':').map(|y| y.parse().unwrap()).collect(); (v[0], v[1], v.get(2).copied().unwrap_or(0)) }).collect();
+    let sets: Vec<(usize, usize)> = sets.split(',').map(|x| { let (a, b) = x.split_once(':').unwrap(); (a.parse().unwrap(), b.parse().unwrap()) }).collect();
     let mut g = Glimmer::load(dir, 1, n + 64, sets.iter().map(|x| x.1).max().unwrap())?; let mut base: Option<Vec<(f64, bool)>> = None;
-    for (least, rows, test) in sets {
-        g.big_min = least; g.test = test; let (mut o, mut t, mut p): (Vec<(f64, bool)>, f64, usize) = (vec![], 0.0, 0);
+    for (least, rows) in sets {
+        g.big_min = least; let (mut o, mut t, mut p): (Vec<(f64, bool)>, f64, usize) = (vec![], 0.0, 0);
         while p < n { let e = (p + rows).min(n); let r: Vec<Row> = (p..e).map(|i| Row { slot: 0, tok: ids[i], pos: i }).collect();
             g.s.sync()?; let t0 = std::time::Instant::now(); g.forward(&r, &[])?; g.s.sync()?; t += t0.elapsed().as_secs_f64();
             let last = e.min(n - 1); let mut a = p; while a < last { let b = (a + DROWS).min(last); o.extend(g.pass_loss(a - p, &ids[a + 1..b + 1])?); a = b; } p = e; }
         let mut h = 0xcbf29ce484222325u64; for c in g.kc.iter().chain(&g.vc) { for x in c.download_at::<u64>(0, n * 64)? { h = (h ^ x).wrapping_mul(0x100000001b3); } }
         let m = |v: &[(f64, bool)]| (v.iter().map(|x| x.0).sum::<f64>() / v.len() as f64, 100.0 * v.iter().filter(|x| x.1).count() as f64 / v.len() as f64);
-        let (l, top) = m(&o); print!("from {least:4} rows {rows:4} test {test}: loss {l:.5}  top-1 {top:.2}%  K/V {h:016x}  {:.0} tok/s", n as f64 / t);
+        let (l, top) = m(&o); print!("from {least:4} rows {rows:4}: loss {l:.5}  top-1 {top:.2}%  K/V {h:016x}  {:.0} tok/s", n as f64 / t);
         match &base { None => { println!(); base = Some(o); }
             Some(b) => { let d: Vec<f64> = o.iter().zip(b).map(|(x, y)| x.0 - y.0).collect(); let mu = d.iter().sum::<f64>() / d.len() as f64; let se = (d.iter().map(|x| (x - mu).powi(2)).sum::<f64>()).sqrt() / d.len() as f64;
                 println!("  | vs first {mu:+.5} +- {se:.5}"); } }
@@ -594,46 +588,19 @@ pub fn cli_pfexact(dir: &str, ids: &str) -> R<()> {
     let f = |x: u16| f32::from_bits((x as u32) << 16) as f64; const V: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]; let mut tot = [[0f64; 2]; 2];           // [kernel][signed relative error, squared relative error]
     let rows: Vec<Row> = (0..m).map(|i| Row { slot: 0, tok: ids[i], pos: i }).collect(); g.forward(&rows, &[])?; g.s.sync()?;     // buffers now hold the last layer's activations
     for li in [0usize, 9, 21, 33, 45, 51] { for name in ["up", "down"] {
-        let (lin, x) = if name == "up" { (g.layers[li].up, g.x.ptr) } else { (g.layers[li].down, g.act.ptr) }; let (n, k) = (lin.n, lin.k); let xb = DBuf::new(m * k * 2)?; cuda::copy_d2d(xb.ptr, x, m * k * 2, &g.s)?; g.s.sync()?; let xh = xb.download::<u16>(m * k)?;
+        let (lin, x) = if name == "up" { (g.layers[li].up, g.x.ptr) } else { (g.layers[li].down, g.act.ptr) }; let (n, k) = (lin.n, lin.k); let xb = DBuf::new(m * k * 2)?;
+        // the inputs of `down` lie in blocks (glimmer.cu, blocked()): put them into rows
+        let xh = if name == "up" { cuda::copy_d2d(xb.ptr, x, m * k * 2, &g.s)?; g.s.sync()?; xb.download::<u16>(m * k)? } else { let b = g.act.download::<u16>(m / 128 * k * 136)?; let h: Vec<u16> = (0..m * k).map(|i| { let (r, c) = (i / k, i % k); b[((r / 128) * (k / 128) + c / 128) * 17408 + (r % 128) * 136 + c % 128] }).collect(); xb.upload(&h)?; h };
         let p = format!("model.language_model.layers.{li}.mlp.{name}_proj"); let get = |x: &str| v.bytes(&format!("{p}.{x}")).ok_or(format!("missing {p}.{x}")); let (w, sc) = (get("weight")?, get("weight_scale")?); let nr = 32;
         let mut r = vec![0f64; 32 * nr]; for t in 0..32 { for j in 0..nr { let mut a = 0.0; for c in 0..k { let q = (w[j * k / 2 + c / 2] >> ((c & 1) * 4)) & 15; let v = V[(q & 7) as usize] * if q & 8 != 0 { -1.0 } else { 1.0 }; a += v * crate::glimmer_look::e4m3(sc[j * k / 16 + c / 16] as usize) as f64 * f(xh[t * 31 * k + c]); } r[t * nr + j] = a * lin.g as f64; } }
         let mut o = format!("layer {li:2} {name:4}"); let y = DBuf::new(m * I * 2)?;
         for big in [false, true] {
             // the decode kernel of an MLP input gives silu(gate) * up: `up` as a gate and up pair is only checked on the prompt kernel
-            if !big && name == "up" { continue; } g.tk.mm(&[(&lin, y.ptr, false)], xb.ptr, m, big, &g.s)?; g.s.sync()?; let yh = y.download::<u16>(m * n)?; let (mut e, mut e2, mut ss) = (0.0, 0.0, 0.0);
+            if !big && name == "up" { continue; } if big && name == "down" { g.tk.bulk(&[(&lin, y.ptr)], false, g.act.ptr, m, &g.s)?; } else { g.tk.mm(&[(&lin, y.ptr, false)], xb.ptr, m, big, &g.s)?; } g.s.sync()?; let yh = y.download::<u16>(m * n)?; let (mut e, mut e2, mut ss) = (0.0, 0.0, 0.0);
             for t in 0..32 { for j in 0..nr { let (a, b) = (f(yh[t * 31 * n + j]), r[t * nr + j]); e += (a - b) * b.signum(); e2 += (a - b) * (a - b); ss += b * b; } }
             tot[big as usize][0] += 1.0; tot[big as usize][1] += e2 / ss; o += &format!("   {}: relative error {:.3e}, bias {:+.1e}", if big { "prompt" } else { "decode" }, (e2 / ss).sqrt(), e / ss.sqrt() / 32.0); }
         println!("{o}");
     } }
     println!("all: decode {:.4e}   prompt {:.4e}   (bf16 output rounding alone is about 2.1e-3)", (tot[0][1] / tot[0][0]).sqrt(), (tot[1][1] / tot[1][0]).sqrt());
-    Ok(())
-}
-/// `glimmer-gemm8 <model> [rows]`: speed of the prompt matrices of the MLP: today's kernel (real weights) against the engine's FP8 and NVFP4 prompt kernels (stand-in codes: speed only)
-pub fn cli_gemm8(dir: &str, m: usize) -> R<()> {
-    #[repr(C)] #[derive(Clone, Copy, Default)] struct GMat { w: u64, s: u64, y: u64, ws2: f32, n: i32, ldy: i32, b0: i32 } #[repr(C)] #[derive(Clone, Copy)] struct GArgs { m: [GMat; 4], nmat: i32, pad: i32 }
-    let _d = cuda::Device::open(0)?; let g = Glimmer::load(dir, 1, 4096, m)?; let md = Module::load(cuda::cubin("gemmx"))?;
-    let act: Vec<u16> = (0..m * I).map(|i| half_bits(((i * 37 % 101) as f32 - 50.0) / 50.0)).collect(); g.act.upload(&act)?; g.x.upload(&act[..m * D])?;
-    let time = |name: &str, gf: f64, f: &dyn Fn() -> R<()>| -> R<f64> { let mut t = vec![]; for _ in 0..12 { g.s.sync()?; let t0 = std::time::Instant::now(); for _ in 0..4 { f()?; } g.s.sync()?; t.push(t0.elapsed().as_secs_f64() / 4.0); } t.sort_by(|a, b| a.total_cmp(b)); println!("{name:44} {:7.3} ms  {:5.0} TFLOPS", t[6] * 1e3, gf / t[6] / 1e12); Ok(t[6]) };
-    let fl = |n: usize, k: usize| 2.0 * (n * k * m) as f64; let (nl, l) = (Cell::new(0usize), &g.layers); let next = || { nl.set((nl.get() + 1) % NL); &l[nl.get()] };
-    time("now: gate + up (one kernel each)", 2.0 * fl(I, D), &|| { let l = next(); g.tk.mm(&[(&l.gate, g.mg.ptr, false), (&l.up, g.mu.ptr, false)], g.x.ptr, m, true, &g.s) })?;
-    time("now: down", fl(D, I), &|| { let l = next(); g.tk.mm(&[(&l.down, g.y.ptr, false)], g.act.ptr, m, true, &g.s) })?;
-    let mt = Module::load_wide(cuda::cubin("glimmer_t32"))?;
-    println!("down matrices with byte scales: {} of {NL}", l.iter().filter(|x| x.down.lo < 0).count());
-    for (a, what) in [(1, "no copies"), (2, "no decoding"), (3, "neither"), (4, "one barrier"), (5, "one barrier, no copies"), (6, "one barrier, no decoding"), (7, "one barrier, neither"), (8, "no activation copies"), (16, "no weight copies"), (32, "copies from the same place")] { let f = mt.func(&format!("gl_t32_prompt_a{a}"))?; f.set_max_dyn_smem(PSM)?;
-        time(&format!("down, {what}"), fl(D, I), &|| { let l = loop { let l = &next().down; if l.lo < 0 { break l; } }; unsafe { f.launch((m.div_ceil(128) as u32, l.n.div_ceil(128) as u32, 1), (256, 1, 1), PSM as u32, g.s.s, &mut args![l.t, l.rb as i32, l.t0 as i32, l.lo, l.g, g.act.ptr, g.y.ptr, l.n as i32, l.k as i32, m as i32])?; } Ok(()) })?; }
-    time("wide: gate, up and silu(gate) * up", 2.0 * fl(I, D), &|| { let l = next(); g.tk.wide(&[(&l.gate, g.mg.ptr), (&l.up, g.mg.ptr)], true, g.x.ptr, m, &g.s) })?;
-    time("wide: down", fl(D, I), &|| { let l = next(); g.tk.wide(&[(&l.down, g.y.ptr)], false, g.act.ptr, m, &g.s) })?;
-    let qn = l[0].q.n * 2 + l[0].k.n * 2; time("now: q, k, v, g", fl(qn, D), &|| { let l = next(); g.tk.mm(&[(&l.q, g.q.ptr, false), (&l.k, g.k.ptr, false), (&l.v, g.v.ptr, false), (&l.g, g.g.ptr, false)], g.x.ptr, m, true, &g.s) })?;
-    time("wide: q, k, v, g", fl(qn, D), &|| { let l = next(); g.tk.wide(&[(&l.q, g.q.ptr), (&l.k, g.k.ptr), (&l.v, g.v.ptr), (&l.g, g.g.ptr)], false, g.x.ptr, m, &g.s) })?;
-    if env_usize("GLIMMER_GEMM8", 0) == 0 { return Ok(()); }
-    let fill = |bytes: usize, v: &[u8]| -> R<DBuf> { let b = DBuf::new(bytes)?; let c: Vec<u8> = (0..bytes).map(|i| v[(i * 7 + i / 131) % v.len()]).collect(); b.upload(&c)?; Ok(b) };
-    let (xq, xs) = (DBuf::new(m * I)?, DBuf::new(m * I / 16)?); let pack = md.func("gx_pack_mx8")?;
-    for (k, x) in [(D, g.x.ptr), (I, g.act.ptr)] { time(&format!("FP8: inputs, {k} columns"), 0.0, &|| unsafe { Ok(pack.launch(((m * k / 32 + 255) as u32 / 256, 1, 1), (256, 1, 1), 0, g.s.s, &mut args![x, k as i32, k as i32, m as i32, xq.ptr, xs.ptr])?) })?; }
-    for fmt in [3usize, 1] { let (w8, s8) = if fmt == 3 { (fill(2 * I * D, &[0x38, 0xb4, 0x2a, 0x31, 0xbc])?, fill(2 * I * D / 32, &[127, 126, 128])?) } else { (fill(I * D, &[0x12, 0xa3, 0x71, 0x29])?, fill(2 * I * D / 16, &[0x38, 0x3a, 0x35])?) };
-        if fmt == 1 { let q = fill(m * I / 2, &[0x12, 0xa3, 0x71, 0x29])?; cuda::copy_d2d(xq.ptr, q.ptr, m * I / 2, &g.s)?; let q = fill(m * I / 16, &[0x38, 0x3a, 0x35])?; cuda::copy_d2d(xs.ptr, q.ptr, m * I / 16, &g.s)?; g.s.sync()?; }
-        for (nr, nt, ct, wt) in [(4usize, 2usize, 8usize, 2usize), (8, 2, 8, 1)] { let f = md.func(&format!("gx_dense_f{fmt}_r{nr}_t{nt}_c{ct}_w{wt}_s2"))?; let (tn, tm) = (16 * nr * wt, 8 * ct * nt); let sm = (2 * ((tn + tm) * 144 + (tn + tm) * if fmt == 3 { 4 } else { 16 })).max(tm * tn * 4); f.set_max_dyn_smem(sm as i32)?;
-            let go = |mats: &[(usize, u64, usize)], k: usize| -> R<()> { let mut a = GArgs { m: [GMat::default(); 4], nmat: mats.len() as i32, pad: 0 }; let mut b0 = 0; for (i, x) in mats.iter().enumerate() { let e = (x.2 * I * D) as u64; a.m[i] = GMat { w: w8.ptr + if fmt == 3 { e } else { e / 2 }, s: s8.ptr + e / if fmt == 3 { 32 } else { 16 }, y: x.1, ws2: 1.0, n: x.0 as i32, ldy: -(x.0 as i32), b0: b0 as i32 }; b0 += x.0.div_ceil(tn); }
-                unsafe { f.launch((m.div_ceil(tm) as u32, b0 as u32, 1), ((32 * nr * nt) as u32, 1, 1), sm as u32, g.s.s, &mut args![a, xq.ptr, xs.ptr, k as i32, m as i32, 8i32 << 8])?; } Ok(()) };
-            let n = if fmt == 3 { "FP8" } else { "NVFP4" }; time(&format!("{n}: gate + up, tiles {nr}x{nt}x{ct}x{wt}"), 2.0 * fl(I, D), &|| go(&[(I, g.mg.ptr, 0), (I, g.mu.ptr, 1)], D))?; time(&format!("{n}: down"), fl(D, I), &|| go(&[(D, g.y.ptr, 0)], I))?; } }
     Ok(())
 }
