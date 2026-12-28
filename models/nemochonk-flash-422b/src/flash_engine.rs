@@ -12,9 +12,16 @@ pub struct FlashEngine { tx: Mutex<Sender<Job>> }
 
 fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
 
+/// SplitMix64: seeds that lie close together (times, 1, 2, 3) still give unrelated numbers from the first draw on.
 struct Rng(u64);
 impl Rng {
-    fn next(&mut self) -> u64 { let mut x = self.0; x ^= x << 13; x ^= x >> 7; x ^= x << 17; self.0 = x; x }
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
     fn unif(&mut self) -> f64 { (self.next() >> 11) as f64 / (1u64 << 53) as f64 }
 }
 
@@ -152,7 +159,7 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             let _ = job.out.send(Ev::Done(GenStats { prefill_s: t0.elapsed().as_secs_f64(), decode_s: 0.0, rounds: 0, drafted: 0, accepted: 0, cached: cached as u64 }));
             continue;
         }
-        let mut rng = Rng(r.seed.unwrap_or_else(|| (t0.elapsed().as_nanos() as u64) ^ 0x9e3779b97f4a7c15).max(1));
+        let mut rng = Rng(r.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)));
         let mut next_tok = match sample_batch(&m, last_idx, 1, r, &mut rng) {
             Ok(v) => v[0],
             Err(e) => { let _ = job.out.send(Ev::Err(e)); continue; }
@@ -327,5 +334,19 @@ mod client_gone_tests {
         assert!(!h.is_finished(), "the shared socket was left non-blocking");
         drop(c);
         assert_eq!(h.join().unwrap().unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod rng_tests {
+    use super::Rng;
+    /// The first draw decides how an answer opens. It must be even for seeds that differ by nanoseconds and for small seeds.
+    #[test]
+    fn first_draws_are_even_for_close_seeds() {
+        for (start, step) in [(1u64, 1u64), (3_000_000, 977), (1_766_900_000_000_000_000, 1_000_003)] {
+            let mut bins = [0usize; 10];
+            for k in 0..10_000u64 { bins[(Rng(start + k * step).unif() * 10.0) as usize] += 1; }
+            assert!(bins.iter().all(|&b| (850..1150).contains(&b)), "{start} {step}: {bins:?}");
+        }
     }
 }

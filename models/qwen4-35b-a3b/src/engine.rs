@@ -471,7 +471,7 @@ fn score_job_inner(m: &mut Model, si: usize, r: &GenRequest, mmax: usize, maxpos
     out.prefill_s = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     let budget = r.max_tokens.min(maxpos - n - 1);
-    let mut rng = r.seed.unwrap_or(0x9E3779B97F4A7C15 ^ (t0.elapsed().as_nanos() as u64)) | 1;
+    let mut rng = r.seed.unwrap_or_else(clock_seed);
     let mut cur = cur.unwrap();
     out.finish = "length";
     while out.gen.len() < budget {
@@ -492,8 +492,17 @@ fn score_job_inner(m: &mut Model, si: usize, r: &GenRequest, mmax: usize, maxpos
     Ok(out)
 }
 
-fn xorshift(s: &mut u64) -> u64 { let mut x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; *s = x; x }
-fn rand_f64(s: &mut u64) -> f64 { (xorshift(s) >> 11) as f64 / (1u64 << 53) as f64 }
+/// SplitMix64: seeds that lie close together (times, 1, 2, 3) still give unrelated numbers from the first draw on.
+fn splitmix(s: &mut u64) -> u64 {
+    *s = s.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = *s;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+fn rand_f64(s: &mut u64) -> f64 { (splitmix(s) >> 11) as f64 / (1u64 << 53) as f64 }
+/// Seed of a request that names none: the clock. The time spent on the prompt hardly varies when the prompt is cached.
+fn clock_seed() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) }
 
 /// Compute filtered (top_k + top_p + temperature) target probability distribution from sorted top-64 pairs.
 fn target_dist_topk(tk: &[(u32, f32)], temp: f32, top_k: usize, top_p: f32) -> Vec<(u32, f64)> {
@@ -825,7 +834,7 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             let (si, hit) = match best { Some(b) => b, None => ((0..nslot).filter(|&i| slots[i].is_none()).min_by_key(|&i| used[i]).unwrap(), 0) };
             tick += 1; used[si] = tick;
             if hit > 0 { m.snapshot_slot(si, false)?; nhit += 1; nhit_tok += hit as u64; } else { m.reset_slot(si)?; cached[si] = None; }
-            let seed = job.r.seed.unwrap_or(0x9E3779B97F4A7C15 ^ (job.t0.elapsed().as_nanos() as u64) ^ ((si as u64) << 32)) | 1;
+            let seed = job.r.seed.unwrap_or_else(|| clock_seed() ^ ((si as u64) << 32));
             let toks = job.r.prompt.clone();
             if let Ok(f) = std::env::var("FERRITE_DUMP_PROMPT") {
                 use std::io::Write;
@@ -1553,6 +1562,19 @@ fn run(m: &mut Model, rx: Receiver<Job>, nslot: usize, maxpos: usize, mmax: usiz
             if think_guard { eprintln!("ferrite: thinking-loop guard: {} cycle breaks, {} forced </think>", nguard.0, nguard.1); }
             if let Some((c, g, sm)) = m.head2_stats() { eprintln!("ferrite: screened head: {c} passes, {g} greedy-margin fallbacks, {sm} sampling-margin fallbacks"); }
             tlog = Instant::now(); npass = 0; nrows = 0; nemit = 0; tpass = 0.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod rng_tests {
+    /// The first draw decides how an answer opens. It must be even for seeds that differ by nanoseconds and for small seeds.
+    #[test]
+    fn first_draws_are_even_for_close_seeds() {
+        for (start, step) in [(1u64, 1u64), (20_000_000, 977), (1_766_900_000_000_000_000, 1_000_003)] {
+            let mut bins = [0usize; 10];
+            for k in 0..10_000u64 { let mut s = start + k * step; bins[(super::rand_f64(&mut s) * 10.0) as usize] += 1; }
+            assert!(bins.iter().all(|&b| (850..1150).contains(&b)), "{start} {step}: {bins:?}");
         }
     }
 }
