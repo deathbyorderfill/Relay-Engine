@@ -44,6 +44,28 @@ Both builds served the same prompts at 256K context, `FLASH_TRUNK_LM3=0`, `FLASH
 - `LM3=1` was checked at engine level only: 806 tok/s with 4096-row passes, 582 with the older kernels at 1024.
 - `FLASH_PF=0` selects the older prefill kernels; `FLASH_KPROF=1` times each kernel.
 
+## 2-bit weights
+
+[sdworld/NemoChonk-Flash-422B-A24B-2bit-Relay](https://huggingface.co/sdworld/NemoChonk-Flash-422B-A24B-2bit-Relay): 88 GiB, 1.8 bits per weight on average, about 99 GiB of memory while serving with a 256K context. The engine finds the
+`nq/` and `body/` folders inside the weights folder by itself.
+
+```bash
+hf download sdworld/NemoChonk-Flash-422B-A24B-2bit-Relay --local-dir NemoChonk-Flash-2bit
+FLASH_TRUNK_LM3=0 FLASH_ROUTE_MASS=0.80 FLASH_MMAX=4096 FLASH_MAXPOS=262144 \
+  ./target/release/relay flash-serve NemoChonk-Flash-2bit 127.0.0.1:30000
+```
+
+| One DGX Spark, one request | NVFP4 weights (94.3 GiB) | **2-bit weights (88 GiB)** |
+|---|---:|---:|
+| Prose / Code / Math / Edit, greedy | 27.1 / 31.6 / 43.6 / 39.3 tok/s | **39.4 / 42.7 / 58.7 / 50.4 tok/s** |
+| Prose / Code / Math / Edit, `T=1` | not measured the same way | 35.0 / 40.8 / 56.6 / 50.1 tok/s |
+| Prefill 6.4K / 28K / 90K | 1,065 / 1,048 / 994 tok/s | **1,289 / 1,278 / 1,188 tok/s** |
+| GSM8K-200 | 193 | 195 |
+| HumanEval | not measured here | 161 / 164 |
+
+The two columns were measured on different days, and the NVFP4 weights come from another variant of the model, so small differences in the scores mean nothing. Kernels: `kernels/nemo_nqf.cu` (experts), `kernels/flash_fq.{h,cu}` and
+`kernels/flash_fq2.cu` (main body). They read codes from [FITQ](https://github.com/Morrowmake/fitq) by Morrowmake, with thanks; see [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
+
 ## Quick Start
 
 Build the unified `relay` binary from the repo root:

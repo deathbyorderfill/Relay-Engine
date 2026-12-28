@@ -1,0 +1,28 @@
+# Third-party notices
+
+## FITQ
+
+Used in `models/nemochonk-flash-422b/kernels/flash_fq*` and `models/nemochonk-flash-422b/kernels/nemo_nqf.cu`. The decoders were written for this engine
+from the format specification (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/); the order of the data was changed. Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+```
+FITQ (Fewest-Instruction Trellis Quantization)
+Copyright 2026 Morrowmake
+
+This product includes or is derived from FITQ trellis codebooks,
+quantization methods, or encoder/decoder software developed by Morrowmake
+(https://github.com/Morrowmake/fitq).
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+The FITQ binary format specification (FORMAT.md) and conformance vectors are
+separately licensed as noted in FORMAT.md and vectors_v2/README.md.
+
+Third-Party Attributions
+------------------------
+- Upstream CUDA trellis encoder register-spill reductions, batched two-sided
+  LDLQ linear-algebra vectorizations, and packed MXFP4 GPU-LUT dequantization
+  patterns incorporate Apache-2.0 contributions adapted from mattbelli
+  (https://github.com/mattbelli/ds41-flash-3x80gb, encode/fitq/).
+- Calibration and evaluation text provenance and third-party dataset notices
+  are recorded in fitq/text/NOTICE.md.
+```

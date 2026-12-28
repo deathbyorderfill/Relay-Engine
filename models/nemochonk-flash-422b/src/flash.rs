@@ -31,6 +31,7 @@ const DSA_Q: usize = 1024;    // 8 heads * 128
 const DSA_KW: usize = 136;    // ik 128 | iw 8
 const MOE_L: usize = 1536;
 const MOE_H: usize = 7168;
+const NQ_LMAX: usize = MOE_H + 352; // LMAX in nemo_nqf.cu
 const TOPK: usize = 2048;
 const N_GDP: usize = 40;
 const N_ATT_CORE: usize = 12;
@@ -60,6 +61,7 @@ struct Fp4W { c: u64, sc: u64, g: f32 }
 enum TrunkW {
     Fp4(Fp4W),
     Lm3 { c: u64, sc: u64, g: f32 },
+    Own(u64), // our own codes (FLASH_BODY): key in flash_fq::Body
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +102,7 @@ struct Moe {
     sw1: TrunkW, sw2: TrunkW,
     h: usize,
     tab: DBuf, // [512 * 6] u64: w1, s1, g1_bits, w2, s2, g2_bits
+    nq: Option<DBuf>, // [512] u64: records of our own expert codes (FLASH_NQ)
 }
 struct MtpW {
     lin: TrunkW,
@@ -147,6 +150,7 @@ struct Bufs {
     rl: DBuf, ids: DBuf, wts: DBuf,
     z: DBuf, zh: DBuf, ea: DBuf, eo: DBuf, ey: DBuf, eyn: DBuf,
     ent: DBuf, prs: DBuf, nexp: DBuf,
+    xq8: DBuf, xs8: DBuf, nl: DBuf, nm: DBuf, nw: DBuf, nx: DBuf, ns: DBuf, // FLASH_NQ: inputs as whole numbers; lists, masks, windows, values and scales of prompt tiles
     qin: DBuf, iq: DBuf, kw: DBuf, ikn: DBuf, ao: DBuf, sel: DBuf, score: DBuf,
     hfin: DBuf, hm: DBuf, hs: DBuf, t1: DBuf, t2: DBuf, mc: DBuf, r0: DBuf, r1: DBuf, last_h: DBuf,
     xh: DBuf, xh2: DBuf,
@@ -169,7 +173,12 @@ const KERNELS: &[&str] = &[
 const PF_KERNELS: &[(&str, i32)] = &[("fp_tiles", 0), ("fp_fill", 0), ("fp_e1", 64 * 272), ("fp_e2", 64 * 128 * 4), ("fp_t4", 2 * 128 * (80 + 272)), ("fp_rec", 0),
     ("fp_rec_norm", 0), ("fp_score", 2 * 128 * 272), ("fp_topk", 0), ("fp_attn", 16 * 4112 + 256 * 80)];
 
+/// kernels/nemo_nqf.cu
+const NQ_KERNELS: &[(&str, i32)] = &[("nqf_x", 0), ("nqf_e1_1", 90 << 10), ("nqf_e1_2", 66 << 10), ("nqf_e1_4", 96 << 10), ("nqf_e1_8", 97 << 10), ("nqf_e2", 98 << 10), ("nqf_list", 31 << 10), ("nqf_e2p", 91 << 10)];
+
 pub struct NemoFlash {
+    _nq: Vec<DBuf>,
+    body: Option<crate::flash_fq::Body>,
     tc: crate::tc::Tc,
     skp: DBuf,
     s2: Stream,
@@ -180,7 +189,7 @@ pub struct NemoFlash {
     pub overlap: bool,
     _dev: Device,
     pub s: Stream,
-    _m: Module, _mpf: Module,
+    _m: Module, _mpf: Module, _mnq: Option<Module>,
     /// the slot and first position of a pass over one sequence
     one: std::cell::Cell<Option<(usize, usize)>>,
     f: HashMap<&'static str, Func>,
@@ -261,10 +270,27 @@ impl NemoFlash {
         let use_lm3 = has_lm3 && (v_gptq.is_some() || env_bool("FLASH_TRUNK_LM3", true));
         let lm3_from_gptq = use_lm3 && v_gptq.is_some();
 
+        // FLASH_BODY=<dir>: matrices of the main body with a file <dir>/<tensor name>.bq come from it, in our own codes
+        let sub = |env: &str, name: &str| std::env::var(env).ok().or_else(|| { let p = PathBuf::from(dir).join(name); p.is_dir().then(|| p.to_string_lossy().into_owned()) }).filter(|d| !d.is_empty());
+        let bd_dir = sub("FLASH_BODY", "body");
+        let mut body_names: Vec<String> = vec![];
+        if let Some(d) = &bd_dir {
+            for (i, _, ffn, fi) in &spec {
+                let mut c: Vec<String> = ["wq", "wv", "wo_gate", "wk", "wo"].iter().map(|x| format!("layers.{i}.attention.{x}.weight")).collect();
+                let f = match ffn { Ffn::Dense => format!("layers.{fi}.ffn.ffn"), _ => format!("layers.{fi}.shared_experts") };
+                c.push(format!("{f}.w1.weight")); c.push(format!("{f}.w2.weight"));
+                body_names.extend(c.into_iter().filter(|n| PathBuf::from(d).join(format!("{n}.bq")).exists()));
+            }
+            if body_names.is_empty() { return Err(format!("FLASH_BODY: no .bq files in {d}").into()); }
+        }
+        let body_bytes: usize = body_names.iter().map(|n| std::fs::metadata(format!("{}/{n}.bq", bd_dir.as_ref().unwrap())).map(|m| m.len() as usize).unwrap_or(0)).sum();
+        let in_body: std::collections::HashSet<String> = body_names.iter().flat_map(|n| [format!("{n}.q4codes"), format!("{n}.q4scales")]).collect();
+
         // Skip tok_embeddings (host mmap), vision, scalar .q4g/.lm3g/.weight_scale_2, and superseded weight formats!
         let want = |n: &str| -> bool {
             if n.starts_with("vision_") || n.starts_with("tok_embeddings.") { return false; }
             if !want_mtp && n.starts_with("mtp_") { return false; }
+            if in_body.contains(n) { return false; }
             if n.ends_with(".q4g") || n.ends_with(".lm3g") || n.ends_with(".weight_scale_2") { return false; }
             if n.starts_with("output.weight.") {
                 if use_head4 { return n.ends_with(".q4codes") || n.ends_with(".q4scales"); }
@@ -281,7 +307,11 @@ impl NemoFlash {
         };
         let need_base: usize = v.tensors.iter().filter(|t| want(&t.name)).map(|t| t.nbytes).sum();
         let need_gptq: usize = v_gptq.as_ref().map(|vg| vg.tensors.iter().filter(|t| want_gptq(&t.name)).map(|t| t.nbytes).sum()).unwrap_or(0);
-        let need = need_base + need_gptq;
+        // FLASH_NQ=<dir>: layers with a file <dir>/<layer>.nq take their experts from it (their folded projections are ordinary tensors)
+        let nqd = sub("FLASH_NQ", "nq");
+        let nqf = |l: usize| nqd.as_ref().map(|d| PathBuf::from(d).join(format!("{l}.nq"))).filter(|p| p.exists());
+        let nq_bytes: usize = spec.iter().filter_map(|b| nqf(b.0)).map(|p| std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0)).sum();
+        let need = need_base + need_gptq + nq_bytes + body_bytes;
         let n_att = if want_mtp { N_ATT_ALL } else { N_ATT_CORE };
         let cpos = (maxpos + 127) / 128 * 128;
         let slot_kv = n_att * cpos * (512 + 512 + 256);
@@ -299,17 +329,40 @@ impl NemoFlash {
         }
 
         let w = Weights::load(&v, &want, true, true)?;
+        let mut nq: HashMap<String, DBuf> = HashMap::new();
+        let mut nq_own: Vec<DBuf> = vec![];
+        for l in spec.iter().map(|b| b.0) {
+            use std::io::{Read, Seek, SeekFrom};
+            let p = match nqf(l) { Some(p) => p, None => continue };
+            const H: usize = 4096 + 2 * MOE_L * D * 2; const HEAD: usize = 32256;
+            let n = std::fs::metadata(&p)?.len() as usize;
+            if n < H + 512 * HEAD { return Err(format!("{}: too short", p.display()).into()); }
+            let mut fl = std::fs::File::open(&p)?; let mut hd = vec![0u8; 4096]; fl.read_exact(&mut hd)?; fl.seek(SeekFrom::Start(H as u64))?;
+            let rec = DBuf::new(n - H + 256)?; let base = (rec.ptr + 255) / 256 * 256; let (mut at, mut buf) = (0usize, vec![0u8; 64 << 20]);
+            while at < n - H { let k = buf.len().min(n - H - at); fl.read_exact(&mut buf[..k])?; rec.upload_at((base - rec.ptr) as usize + at, &buf[..k])?; at += k; }
+            cuda::ctx_sync()?;
+            { use std::os::fd::AsRawFd; extern "C" { fn posix_fadvise(fd: i32, off: i64, len: i64, adv: i32) -> i32; } unsafe { posix_fadvise(fl.as_raw_fd(), 0, 0, 4); } }      // give the file's pages back
+            let tab: Vec<u64> = hd.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            if tab.iter().any(|&t| t % 256 != 0 || t as usize + HEAD > n - H) { return Err(format!("{}: bad record table", p.display()).into()); }
+            nq.insert(format!("layers.{l}"), DBuf::from_slice(&tab.iter().map(|t| base + t).collect::<Vec<u64>>())?); nq_own.push(rec);
+        }
+        if !nq.is_empty() { eprintln!("flash: FLASH_NQ: {} layers with our own expert codes ({:.2} GiB)", nq.len(), nq_own.iter().map(|x| x.bytes).sum::<usize>() as f64 / 1073741824.0); }
+        let any_nq = !nq.is_empty(); let nq = std::cell::RefCell::new(nq);
         let w_gptq = match &v_gptq {
             Some(vg) if lm3_from_gptq => Some(Weights::load(vg, &want_gptq, true, true)?),
             _ => None,
         };
         let s = Stream::new()?;
         let s2 = Stream::new()?;
+        let body = if body_names.is_empty() { None } else {
+            let b = crate::flash_fq::Body::load(bd_dir.as_ref().unwrap(), &body_names, mmax, &s)?;
+            eprintln!("flash: FLASH_BODY: {} matrices of the main body in our own codes ({:.2} GiB)", body_names.len(), b.bytes as f64 / 1073741824.0); Some(b) };
         let m = Module::load(cuda::cubin("nemo_flash"))?;
         let mut f = HashMap::new();
         for k in KERNELS { f.insert(*k, m.func(k)?); }
         let mpf = Module::load(cuda::cubin("nemo_flash_pf"))?;
         for (k, sm) in PF_KERNELS { let fx = mpf.func(k)?; if *sm > 0 { fx.set_max_dyn_smem(*sm)?; } f.insert(*k, fx); }
+        let mnq = if any_nq { let m = Module::load(cuda::cubin("nemo_nqf"))?; for (k, sm) in NQ_KERNELS { let fx = m.func(k)?; if *sm > 0 { fx.set_max_dyn_smem(*sm)?; } f.insert(*k, fx); } Some(m) } else { None };
         let tc = crate::tc::Tc::load()?;
         let skp = DBuf::new(64 * 1024 * 1024)?;
         let skp2 = DBuf::new(16 * 1024 * 1024)?;
@@ -319,6 +372,7 @@ impl NemoFlash {
             Ok(b.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect())
         };
         let trunkw = |base: &str, allow_lm3: bool| -> R<TrunkW> {
+            if let Some(k) = body.as_ref().and_then(|b| b.names.get(base)) { return Ok(TrunkW::Own(*k)); }
             if allow_lm3 && use_lm3 {
                 let (wt, vw) = if lm3_from_gptq {
                     (w_gptq.as_ref().unwrap(), v_gptq.as_ref().unwrap())
@@ -364,7 +418,8 @@ impl NemoFlash {
                 sc.norm = w.ptr(&format!("{l}.shortcut_moe_pre_norm.weight"));
             }
             let mut tab = vec![0u64; 512 * 6];
-            for e in 0..512 {
+            let own = nq.borrow_mut().remove(l);
+            if own.is_none() { for e in 0..512 {
                 let g1 = v.f32_scalar(&format!("{l}.experts.{e}.w1.weight_scale_2"))
                     .ok_or_else(|| format!("missing {l}.experts.{e}.w1.weight_scale_2"))?;
                 let g2 = v.f32_scalar(&format!("{l}.experts.{e}.w2.weight_scale_2"))
@@ -375,7 +430,7 @@ impl NemoFlash {
                 tab[e * 6 + 3] = w.ptr(&format!("{l}.experts.{e}.w2.weight"));
                 tab[e * 6 + 4] = w.ptr(&format!("{l}.experts.{e}.w2.weight_scale"));
                 tab[e * 6 + 5] = g2.to_bits() as u64;
-            }
+            } }
             let h = v.info(&format!("{l}.experts.0.w1.weight"))
                 .map(|ti| ti.shape[0])
                 .unwrap_or(MOE_H);
@@ -391,6 +446,7 @@ impl NemoFlash {
                 sw2: trunkw(&format!("{l}.shared_experts.w2.weight"), allow_lm3)?,
                 h,
                 tab: DBuf::from_slice(&tab)?,
+                nq: own,
             })
         };
         let port = |pfx: &str, norm: &str| -> R<Port> {
@@ -500,7 +556,9 @@ impl NemoFlash {
 
         let pmax = mmax * 10;
         let score_rows = 64usize.min(mmax);
+        let nt = if any_nq { 512 + pmax / 64 + 1 } else { 1 }; let nr = if any_nq { pmax + 8 * nt } else { 1 }; let nq_m = if any_nq { mmax } else { 1 };
         let b = Bufs {
+            xq8: DBuf::new(nq_m * MOE_L)?, xs8: DBuf::new(nq_m * 64)?, nl: DBuf::new(nt * NQ_LMAX * 2)?, nm: DBuf::new(nt * 448 * 2)?, nw: DBuf::new(nt * 4)?, nx: DBuf::new(nr * NQ_LMAX)?, ns: DBuf::new(nr * 64)?,
             emb_fp8_st: DBuf::new(mmax * D)?,
             emb_sc_st: DBuf::new(mmax * (D / 64) * 2)?,
             r: DBuf::new(mmax * 3 * D * 2)?,
@@ -584,10 +642,11 @@ impl NemoFlash {
             t0.elapsed().as_secs_f64(), mem_available_gib()
         );
         Ok(NemoFlash {
+            body,
             tc, skp, s2, skp2, side: std::cell::Cell::new(false),
             ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?,
             overlap: env_bool("FLASH_OVERLAP", true),
-            _dev: dev, s, _m: m, _mpf: mpf, one: std::cell::Cell::new(None), f, view: v, _w: w, _w_gptq: w_gptq, blocks, gdp, att, mtp,
+            _dev: dev, s, _m: m, _mpf: mpf, _mnq: mnq, _nq: nq_own, one: std::cell::Cell::new(None), f, view: v, _w: w, _w_gptq: w_gptq, blocks, gdp, att, mtp,
             head, e4m3_lut, readout, slots, b,
             mmax, maxpos, cpos, n_att,
             graphs: std::cell::RefCell::new(HashMap::new()),
@@ -638,7 +697,7 @@ impl NemoFlash {
     }
     /// a kernel of nemo_flash_pf.cu with its dynamic shared memory
     fn lp(&self, name: &str, g: (u32, u32), b: u32, a: &mut [*mut std::ffi::c_void]) -> R<()> {
-        let sm = PF_KERNELS.iter().find(|k| k.0 == name).unwrap().1 as u32;
+        let sm = PF_KERNELS.iter().chain(NQ_KERNELS).find(|k| k.0 == name).unwrap().1 as u32;
         self.kp(name, a.len(), || unsafe { Ok(self.f[name].launch((g.0, g.1, 1), (b, 1, 1), sm, self.cs().s, a)?) })
     }
     /// is the prefill path `bit` in use for a pass of m rows?
@@ -676,8 +735,14 @@ impl NemoFlash {
 
     fn cxh(&self) -> u64 { if self.side.get() { self.b.xh2.ptr } else { self.b.xh.ptr } }
 
+    /// matrices of the main body that share their input, in our own codes
+    fn own(&self, mats: &[(u64, u64, usize, bool)], x: u64, m: usize) -> R<()> {
+        self.body.as_ref().unwrap().mm(mats, x, m, m > 31, self.side.get(), self.cs(), &|n, f| self.kp(n, 0, || f()))
+    }
+
     fn gemm_trunk(&self, w: TrunkW, x: u64, ldx: usize, y: u64, ldy: usize, bf: bool, n: usize, k: usize, m: usize) -> R<()> {
         match w {
+            TrunkW::Own(key) => { assert!(ldx == k); self.own(&[(key, y, ldy, bf)], x, m) }
             TrunkW::Fp4(w4) if self.on(PF_EXACT, m) && bf && k % 128 == 0 && n % 8 == 0 => {
                 let (c, sc, g, ldx_, ldy_, n_, k_, m_) = (w4.c, w4.sc, w4.g, ldx as i32, ldy as i32, n as i32, k as i32, m as i32);
                 self.lp("fp_t4", (((m + 127) / 128) as u32, ((n + 127) / 128) as u32), 256, &mut args![c, sc, g, x, ldx_, y, ldy_, n_, k_, m_])
@@ -798,6 +863,8 @@ impl NemoFlash {
                     ];
                     self.tc.multi_mix(&mm, x, D, D, m, 4 * self.mmax, self.cskp(), self.cs())?;
                 }
+                (TrunkW::Own(wq), TrunkW::Own(wk), TrunkW::Own(wv), TrunkW::Own(wg)) =>
+                    self.own(&[(wq, u, GDP_U, true), (wk, u + 5120 * 2, GDP_U, true), (wv, u + 20480 * 2, GDP_U, true), (wg, u + 28160 * 2, GDP_U, true)], x, m)?,
                 (
                     TrunkW::Lm3 { c: wqc, sc: wqs, g: gq },
                     TrunkW::Lm3 { c: wkc, sc: wks, g: gk },
@@ -956,7 +1023,7 @@ impl NemoFlash {
         if let Some(mi) = cap_mi {
             if self.cap.borrow().is_some() { self.cap_record(&format!("l{mi}.moe_down"), x, D, m)?; }
         }
-        let pf_moe = self.on(PF_MOE, m) && mo.h % 128 == 0;
+        let pf_moe = (self.on(PF_MOE, m) || mo.nq.is_some() && m > 31) && mo.h % 128 == 0;
         self.pm("moe_route_down", || {
             match (mo.gate, mo.down) {
                 (GateW::Mx8 { c: gc, sc: gs }, TrunkW::Fp4(dn)) if m <= 31 => {
@@ -1006,6 +1073,22 @@ impl NemoFlash {
         let (tab, ea, eo) = (mo.tab.ptr, b.ea.ptr, b.eo.ptr);
         let (z, zh, kl, mr) = (b.z.ptr, b.zh.ptr, MOE_L as i32, m as i32);
         let kh = mo.h as i32;
+        if let Some(tab) = &mo.nq {
+            let (tab, ids, xq, xs) = (tab.ptr, b.ids.ptr, b.xq8.ptr, b.xs8.ptr);
+            let msk = if pf_moe { b.nm.ptr } else { 0u64 };
+            let (k, nb, th, ents) = if pf_moe { ("nqf_e1_8", 16, 128, tiles) } else if m <= 8 { ("nqf_e1_1", 8, 256, max_ne) } else if m <= 16 { ("nqf_e1_2", 16, 128, max_ne) } else { ("nqf_e1_4", 16, 128, max_ne) };
+            self.pm("moe_w1_nq", || {
+                self.lp("nqf_x", (m as u32, 1), 384, &mut args![z, xq, xs])?;
+                self.lp(k, (nb, ents), th, &mut args![tab, entp, nx, prsp, xq, xs, ea, msk])
+            })?;
+            self.pm("moe_w2_nq", || {
+                if pf_moe {
+                    let (lst, lw, xp, sc) = (b.nl.ptr, b.nw.ptr, b.nx.ptr, b.ns.ptr);
+                    self.lp("nqf_list", (tiles, 1), 448, &mut args![tab, entp, nx, prsp, ea, msk, lst, lw, xp, sc])?;
+                    self.lp("nqf_e2p", (6, tiles), 128, &mut args![tab, entp, nx, prsp, lst, lw, xp, sc, eo])
+                } else { self.lp("nqf_e2", ((m as i32 * self.route_topk) as u32, 2), 256, &mut args![tab, ids, entp, nx, prsp, ea, eo]) }
+            })?;
+        } else {
         self.pm("moe_w1_fp2", || {
             self.l("nf_h16", ((MOE_L / 256) as u32, m as u32), 256, &mut args![z, zh, kl, mr])?;
             if pf_moe {
@@ -1026,6 +1109,7 @@ impl NemoFlash {
                 self.l("nf_exp2_fp2", ((MOE_L / 16) as u32, max_ne), 256, &mut args![tab, entp, prsp, nx, ea, eo, kh])
             }
         })?;
+        }
         self.pm("moe_up", || {
             let (ey, wts, enorm, eyn, eps) = (b.ey.ptr, b.wts.ptr, mo.enorm, b.eyn.ptr, 1e-5f32);
             self.l("nf_combine", (m as u32, 1), 256, &mut args![eo, wts, ey])?;

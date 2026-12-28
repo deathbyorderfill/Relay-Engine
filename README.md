@@ -52,6 +52,8 @@ Both builds were measured on 2026-12-22 and averaged over two alternating rounds
 
 ### NemoChonk Flash 422B-A24B ([`models/nemochonk-flash-422b/`](models/nemochonk-flash-422b/README.md))
 
+**New: [2-bit weights](https://huggingface.co/sdworld/NemoChonk-Flash-422B-A24B-2bit-Relay)** (88 GiB): 46 tok/s over prose, code, math and editing (greedy), prefill about 1,280 tok/s. [How to run them](models/nemochonk-flash-422b/README.md#2-bit-weights).
+
 Losslessly dead-neuron-pruned 16 early Clamped-ReLU² MoE layers (`-17.1 GiB` in `H16-NVFP2-Dual-G64`) + 2-row/warp fused-`H16` MoE decode & 8-warp smem Tensor-Core prefill + 16-head MQA FlashAttention + 376-matrix GPU GPTQ `LM3` / hardware `NVFP4` dual-trunk checkpoint + Depth-6 MTP + N-gram speculative decoding with **256K context** on a single NVIDIA DGX Spark GB10:
 
 | Metric (Single DGX Spark GB10) | Unpruned Baseline | **Pruned `NVFP4` (`LM3=0`)** | **Pruned `GPTQ-LM3` (`LM3=1`)** |
@@ -114,3 +116,4 @@ passes `docs/PROMOTE.md` and is merged.
 Source-available, all rights reserved. You may view, clone, fork, build and use this software as it is. Modifying it
 or redistributing it needs written permission from the owner first, and it may never be relabelled or presented as
 someone else's work. See [LICENSE](LICENSE); to ask, open an issue.
+Parts that come from others are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

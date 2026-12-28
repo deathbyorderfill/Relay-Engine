@@ -22,6 +22,7 @@ mod json;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_engine.rs"] mod glimmer_engine;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_chat.rs"] mod glimmer_chat;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_serve.rs"] mod glimmer_serve;
+#[path = "../../models/nemochonk-flash-422b/src/flash_fq.rs"] mod flash_fq;
 #[path = "../../models/nemochonk-flash-422b/src/flash.rs"] mod flash;
 #[path = "../../models/nemochonk-flash-422b/src/flash_engine.rs"] mod flash_engine;
 mod safetensors;
