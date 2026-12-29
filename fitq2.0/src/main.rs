@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! Relay FITQ 2.0 standalone binary for NemoChonk Nano 95B-A7B (trellis experts + trellis trunk + 8-warp prefill + lossless branching MTP trees + Q2G32 greedy screening).
+//! Relay FITQ 2.0 standalone binary for NemoChonk Nano 95B-A7B (trellis experts + trellis trunk + 8-warp prefill + branching MTP trees + Q2G32 greedy screening).
 #[path = "../../models/qwen4-35b-a3b/src/chat.rs"] mod chat;
 #[path = "../../engine/src/cuda.rs"] mod cuda;
 #[path = "../../engine/src/fp.rs"] mod fp;

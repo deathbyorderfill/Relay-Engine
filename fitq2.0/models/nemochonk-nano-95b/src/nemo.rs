@@ -90,7 +90,7 @@ pub struct Nemo {
     head8: (u64, u64),
     /// NEMO_HEAD4: NVFP4 copy of the output head (codes, scales, global scale) for screening and drafting; slack in logits
     head4: Option<(DBuf, DBuf, f32)>, slack4: f32,
-    /// NEMO_HEAD2: 2-bit (Q2G32) copy of the output head (227 MB, ~1.0 ms) for lossless greedy screening (falls back to head4 on overflow)
+    /// NEMO_HEAD2: 2-bit (Q2G32) copy of the output head (227 MB, ~1.0 ms) for greedy screening (falls back to head4 on overflow)
     head2: Option<(DBuf, DBuf, f32)>, slack2: f32,
     /// NEMO_TRUNK4: NVFP4 copies (codes, scales, power-of-two global scale) of the big trunk matrices, keyed by the bf16 weight
     /// pointer; the bf16 weight itself holds the same values (dequantized in place) for large passes
@@ -589,7 +589,7 @@ impl Nemo {
         let pf = env_usize("NEMO_PF", 0xFFFF);
         Ok(Nemo { body, _mnq: mnq, _nq_bufs: nq_bufs, trial: Default::default(), pf, ovl_pf: env_bool("NEMO_OVERLAP_PF", true), skip_max: env_usize("NEMO_SKIP_MAX", 32) as i32, g4_min: env_usize("NEMO_G4_MIN", 5), g4_mode: env_usize("NEMO_G4", 1), g4_on: Default::default(), skip: Default::default(), dk: env_usize("NEMO_DK", 0xFFFF), _mpf: mpf, cache_only: std::cell::Cell::new(false), t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
             cap_alias: std::cell::RefCell::new(HashMap::new()), in_gemms: std::cell::Cell::new(false), fp4, _fp4_bufs: fp4_bufs, s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
-            head4, slack4: std::env::var("NEMO_SLACK4").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0), head2, slack2: std::env::var("NEMO_SLACK2").ok().and_then(|x| x.parse().ok()).unwrap_or(6.5), head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), tree_on: std::cell::Cell::new(false), pass: std::cell::Cell::new(None), dense_ctx,
+            head4, slack4: std::env::var("NEMO_SLACK4").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0), head2, slack2: std::env::var("NEMO_SLACK2").ok().and_then(|x| x.parse().ok()).unwrap_or(8.5), head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), tree_on: std::cell::Cell::new(false), pass: std::cell::Cell::new(None), dense_ctx,
             draft_vocab, draft_head, frequent,
             fuse: env_bool("NEMO_FUSE", true),
             expert_a8: env_bool("NEMO_EXPERT_A8", true), expert_a8_2: env_bool("NEMO_EXPERT_A8_2", true), trunk_q8, kv8: env_bool("NEMO_KV8", true), sparse_w2, taps: std::cell::RefCell::new(None),
@@ -1732,7 +1732,7 @@ impl Nemo {
         if (self.head8.0 == 0 && self.head4.is_none()) || self.tc.is_none() || count > self.lmax || count >= TC_MIN { return Ok(None); }
         let (tc, b) = (self.tc.as_ref().unwrap(), &self.b);
         let h = b.hfin.ptr + (first * D * 2) as u64;
-        // Fast 2-bit (Q2G32) lossless greedy screening (~1.0 ms vs ~2.2 ms for NVFP4): falls through to head4 on any cap overflow.
+        // Fast 2-bit (Q2G32) greedy screening (~1.0 ms vs ~2.2 ms for NVFP4): falls through to head4 on any cap overflow.
         let prev_cls = tc.cls.get();
         if cut.iter().all(|&c| c == 0.0) {
             if let Some((c, sc, g)) = &self.head2 {

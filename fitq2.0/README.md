@@ -15,21 +15,23 @@ A separate engine build that runs **NemoChonk Nano 95B-A7B** with trellis-coded 
 
 | tok/s, `T=1` / `T=0` | NVFP4 build | This build |
 |---|---:|---:|
-| Prose, 1 request | 84.4 / 86.2 | **92.7 / 102.3** |
-| Code, 1 request | 97.4 / 105.0 | **113.6 / 121.6** |
-| Math, 1 request | 116.6 / 120.8 | **136.9 / 150.5** |
-| Edit, 1 request | 118.2 / 122.2 | **143.7 / 160.1** |
-| 4 mixed requests | 158.3 / 161.8 | **186.8 / 205.8** |
-| 4 prose requests | 166.0 / 171.8 | **200.2 / 221.3** |
-| Prompt of 0.8K / 6.4K / 28K tokens | 3,242 / 4,447 / 4,151 | **3,572 / 4,537 / 4,255** |
+| Prose, 1 request | 84.4 / 86.2 | **91.3 / 102.9** |
+| Code, 1 request | 97.4 / 105.0 | **116.2 / 124.8** |
+| Math, 1 request | 116.6 / 120.8 | **140.0 / 151.3** |
+| Edit, 1 request | 118.2 / 122.2 | **136.1 / 153.3** |
+| 4 mixed requests | 158.3 / 161.8 | **185.5 / 209.8** |
+| 4 prose requests | 166.0 / 171.8 | **195.1 / 222.3** |
+| Prompt of 0.8K / 6.4K / 28K tokens | 3,242 / 4,447 / 4,151 | **3,615 / 4,539 / 4,258** |
 | GSM8K, 200 questions | 195 | 194 |
 
 The NVFP4 column was measured on 2026-12-27 with the same scripts. Speeds move by a few percent from run to run.
 
-## Known limits
-- **Draft trees can change the wording.** Passes of different sizes round differently, so a request does not always give the same text as plain
-  decoding: 21 of 24 short answers were identical. `NEMO_TREE=0` turns the trees off (24 of 24 with both options off).
-- **The 2-bit shortlist can miss the best word at temperature 0**, in about 1 of 80,000 words (5 of 400,000 recorded states). `NEMO_HEAD2=0` turns it off.
+## Same answers
+Draft trees and repeated runs do not change the text: 34 of 34 test answers (24 short, 10 on long prompts, `T=0` and `T=1`) were identical to plain
+decoding with one active request, and identical again when repeated.
+
+The 2-bit shortlist is an approximation with a safety margin (`NEMO_SLACK2`, default 8.5). On 400,000 recorded states the largest gap was 7.25, so none
+would have been missed, but that is a measurement, not a guarantee. `NEMO_HEAD2=0` turns it off.
 
 ## Build and run
 

@@ -2104,17 +2104,22 @@ extern "C" __global__ void __launch_bounds__(512) nm_gdp_rec_tree(const bf16* __
 }
 
 // Tree-masked multi-query attention: identical to nm_attn except keys kpos >= tbase[row] are masked unless (tmask[row] >> (kpos - tbase[row])) & 1.
+// The keys of the row's own branch are numbered without gaps (s: place in the text, at[]: place in the cache), so every sum is grouped exactly as in nm_attn
+// and the result has the same bits as a pass over plain text.
 // grid (16, m), block 256.
 extern "C" __global__ void nm_attn_tree(const bf16* __restrict__ Q, int ldq, const uint64_t* __restrict__ kc, const uint64_t* __restrict__ vc,
                                         const int* __restrict__ nk, const int* __restrict__ sel, const int* __restrict__ tbase,
                                         const uint32_t* __restrict__ tmask, bf16* __restrict__ O) { PDL_ENTRY
-    __shared__ float qs[256]; __shared__ float lg[2048]; __shared__ float wpart[8]; __shared__ float red[2];
+    __shared__ float qs[256]; __shared__ float lg[2048]; __shared__ float wpart[8]; __shared__ float red[2]; __shared__ int at[32];
     const int h = blockIdx.x, row = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const bf16* K = reinterpret_cast<const bf16*>(kc[row]); const bf16* V = reinterpret_cast<const bf16*>(vc[row]);
     const int n_all = nk[row], tb = tbase[row];
-    const uint32_t tm = tmask[row];
-    const bool use_sel = sel && n_all > 2048;
-    const int n = use_sel ? 2048 : n_all;
+    const int own = n_all - tb;                      // cache places after the text that this row may look at
+    const uint32_t tm = own <= 0 ? 0u : own >= 32 ? tmask[row] : tmask[row] & ((1u << own) - 1u);
+    const int n_log = own <= 0 ? n_all : tb + __popc(tm);
+    const bool use_sel = sel && n_log > 2048;
+    const int n = use_sel ? 2048 : n_log;
+    if (tid < 32 && ((tm >> tid) & 1u)) at[__popc(tm & ((1u << tid) - 1u))] = tb + tid;
     const int* sl = sel + (size_t)row * 2048;
     qs[tid] = B2F(Q[(size_t)row * ldq + h * 256 + tid]);
     __syncthreads();
@@ -2123,14 +2128,7 @@ extern "C" __global__ void nm_attn_tree(const bf16* __restrict__ Q, int ldq, con
     for (int j = 0; j < 8; j++) q8[j] = qs[lane * 8 + j];
     float mx = -INFINITY;
     for (int s = warp; s < n; s += 8) {
-        const int kpos = use_sel ? sl[s] : s;
-        if (kpos >= tb) {
-            const int bit = kpos - tb;
-            if (bit >= 32 || !((tm >> bit) & 1u)) {
-                if (lane == 0) lg[s] = -INFINITY;
-                continue;
-            }
-        }
+        const int kpos = use_sel ? sl[s] : s < tb ? s : at[s - tb];
         const uint4 kv = *reinterpret_cast<const uint4*>(K + (size_t)kpos * 256 + lane * 8);
         const uint32_t ku[4] = {kv.x, kv.y, kv.z, kv.w};
         float d = 0.f;
@@ -2155,19 +2153,19 @@ extern "C" __global__ void nm_attn_tree(const bf16* __restrict__ Q, int ldq, con
     __syncthreads();
     const float mval = red[0];
     float su = 0.f;
-    for (int s = tid; s < n; s += 256) { const float p = lg[s] == -INFINITY ? 0.f : expf(lg[s] - mval); lg[s] = p; su += p; }
+    for (int s = tid; s < n; s += 256) { const float p = expf(lg[s] - mval); lg[s] = p; su += p; }
     const float tot = block_sum_det(su, wpart);
     const float inv = 1.0f / tot;
     float acc = 0.f;
     if (!use_sel) {
         int s = 0;
-        for (; s + 3 < n; s += 4) {
+        for (; s + 3 < min(n, tb); s += 4) {
             acc = fmaf(lg[s], B2F(V[(size_t)s * 256 + tid]), acc);
             acc = fmaf(lg[s + 1], B2F(V[(size_t)(s + 1) * 256 + tid]), acc);
             acc = fmaf(lg[s + 2], B2F(V[(size_t)(s + 2) * 256 + tid]), acc);
             acc = fmaf(lg[s + 3], B2F(V[(size_t)(s + 3) * 256 + tid]), acc);
         }
-        for (; s < n; s++) acc = fmaf(lg[s], B2F(V[(size_t)s * 256 + tid]), acc);
+        for (; s < n; s++) acc = fmaf(lg[s], B2F(V[(size_t)(s < tb ? s : at[s - tb]) * 256 + tid]), acc);
     } else {
         for (int s = 0; s < n; s++) acc = fmaf(lg[s], B2F(V[(size_t)sl[s] * 256 + tid]), acc);
     }

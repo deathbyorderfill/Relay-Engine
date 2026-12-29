@@ -61,7 +61,7 @@ extern "C" __global__ void __launch_bounds__(256) nb_in(const bf16* X, const uin
     }
     // Register-only warp-shuffle fast path for B == 128, to == 1, K <= 4096 (prefill passes, 140/144 launches): 0 dynamic smem, 100% coalesced uint2 writes, bit-identical sc[r].
     if (B == 128 && to == 1 && K <= 4096) {
-        __shared__ float sb[32];
+        __shared__ float sb[32], mxs[16];                // two arrays: a fast half-warp stores its sum while others still read the maxima
         const int lane16 = tid & 15, hw = tid >> 4, nblk = K >> 7;
         const unsigned mask16 = 0xFFFFu << (tid & 16);
         const float nb = 0.08838834764831845f;
@@ -87,11 +87,11 @@ extern "C" __global__ void __launch_bounds__(256) nb_in(const bf16* X, const uin
         }
 #pragma unroll
         for (int d = 8; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask16, mx, d));
-        if (lane16 == 0) sb[hw] = mx;
+        if (lane16 == 0) mxs[hw] = mx;
         __syncthreads();
         mx = 1e-8f / nb;
 #pragma unroll
-        for (int i = 0; i < 16; i++) mx = fmaxf(mx, sb[i]);
+        for (int i = 0; i < 16; i++) mx = fmaxf(mx, mxs[i]);
         const float scale = mx * nb / 127.f, iv = 127.f / mx;
         if (tid == 0) reinterpret_cast<float*>(Q)[r] = scale;
 #pragma unroll
