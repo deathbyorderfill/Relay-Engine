@@ -11,6 +11,7 @@ mod json;
 #[path = "../../models/nemochonk-nano-95b/src/nemo.rs"] mod nemo;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_vision.rs"] mod nemo_vision;
 #[path = "../../models/nemochonk-nano-95b/src/nemo_engine.rs"] mod nemo_engine;
+#[path = "../../models/nemochonk-nano-95b-trellis/src/mod.rs"] mod nano_trellis;
 #[path = "../../models/muse-glimmer-30b/src/glimmer.rs"] mod glimmer;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_draft.rs"] mod glimmer_draft;
 #[path = "../../models/muse-glimmer-30b/src/glimmer_look.rs"] mod glimmer_look;
@@ -46,6 +47,8 @@ fn usage() -> ! {
                   test-dflash | test-tree | test-tools | bench-pass | head-err | tokenize | chat-render | serve-echo
   NemoChonk-95B:  nemo-serve <dir> [addr] [--no-vision] | nemo-selftest | nemo-score | nemo-bench | nemo-head-err | nemo-capture
                   nemo-gemm-bench | nemo-taps | nemo-gen | mistral-test | mistral-tokenize | mistral-chat-render | mistral-serve-echo
+  NemoChonk-95B, trellis weights:  nemo-trellis-serve <dir> [addr] [--no-vision] | nemo-trellis-selftest | nemo-trellis-score
+                  nemo-trellis-bench | nemo-trellis-decbench | nemo-trellis-pfbench | nemo-trellis-pfcheck
   NemoChonk-422B: flash-serve <dir> [addr] | flash-bench | flash-spec-bench | flash-route-probe | flash-score | flash-capture | flash-gen");
     std::process::exit(2)
 }
@@ -251,8 +254,18 @@ fn mma_peak() -> Result<(), Box<dyn std::error::Error>> {
     d.sync()?; Ok(())
 }
 
-/// nemo-serve <model dir> [addr] [--no-vision]: OpenAI-compatible API for NemoChonk Nano (vision on by default).
-fn nemo_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+/// The trellis weights lie in <model dir>/nq and <model dir>/body, or where NEMO_NQ and NEMO_BODY say.
+fn trellis_dirs(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
+    for (k, sub) in [("NEMO_NQ", "nq"), ("NEMO_BODY", "body")] {
+        let d = std::env::var_os(k).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(dir).join(sub));
+        if !d.is_dir() { return Err(format!("no trellis weights at {} (set {k} to use another folder)", d.display()).into()); }
+        std::env::set_var(k, d);
+    }
+    Ok(())
+}
+
+/// nemo-serve / nemo-trellis-serve <model dir> [addr] [--no-vision]: OpenAI-compatible API for NemoChonk Nano (vision on by default).
+fn nemo_serve(args: &[String], trellis: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut pos: Vec<&str> = vec![];
     for x in args {
         match x.as_str() {
@@ -266,6 +279,12 @@ fn nemo_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let addr = pos.get(1).copied().unwrap_or("127.0.0.1:30001");
     // fail before loading 56 GiB of weights if another server already holds the port
     drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another nemo-serve running?"))?);
+    if trellis {
+        trellis_dirs(dir)?;
+        let engine = nano_trellis::nemo_engine::NemoEngine::start(dir)?;
+        eprintln!("nemo-trellis: serving on http://{addr}");
+        return mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano");
+    }
     let engine = nemo_engine::NemoEngine::start(dir)?;
     eprintln!("nemo: serving on http://{addr}");
     mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano")
@@ -293,6 +312,7 @@ fn main() {
     let view = std::env::var("FERRITE_MODEL").unwrap_or_else(|_| default_view());
     let arg_view = a.get(2).filter(|s| !s.starts_with("--")).cloned().unwrap_or_else(|| view.clone());
     let flag = |f: &str| a.iter().any(|x| x == f);
+    if a[1].starts_with("nemo-trellis-") && a[1] != "nemo-trellis-serve" && a.len() > 2 { if let Err(e) = trellis_dirs(&a[2]) { eprintln!("error: {e}"); std::process::exit(1); } }
     let r = match a[1].as_str() {
         "info" => info(),
         "list" => list(&arg_view, flag("--all")),
@@ -321,7 +341,15 @@ fn main() {
         "prefill-hash" => model::prefill_hash(&view),
         "dump-moe-cal" => model::dump_moe_cal(&view, a.get(2).map(|s| s.as_str()).unwrap_or(""), a.get(3).map(|s| s.as_str()).unwrap_or("")),
         "nemo-taps" => nemo::cli_taps(&a[2], &a[3], &a[4]),
-        "nemo-serve" => nemo_serve(&a[2..]),
+        "nemo-serve" => nemo_serve(&a[2..], false),
+        "nemo-trellis-serve" => nemo_serve(&a[2..], true),
+        "nemo-trellis-score" => nano_trellis::nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
+        "nemo-trellis-bench" => nano_trellis::nemo::cli_bench(&a[2]),
+        "nemo-trellis-decbench" => nano_trellis::nemo::cli_decbench(&a[2], &a[3], a.get(4).map(|s| s.as_str()).unwrap_or("0,65535"), a.get(5).map(|s| s.as_str()).unwrap_or("1,2,3,4,16")),
+        "nemo-trellis-pfcheck" => nano_trellis::nemo::cli_pfcheck(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1024), a.get(5).map(|s| s.as_str()).unwrap_or("0,65535"), a.get(6).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX)),
+        "nemo-trellis-pfbench" => nano_trellis::nemo::cli_pfbench(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1024),
+            &a.get(5).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or_else(|| vec![1024, 4096, 8192, 32768])),
+        "nemo-trellis-selftest" => nano_trellis::nemo::cli_selftest(&a[2], &a[3]),
         "nemo-score" => nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
         "nemo-gemm-bench" => nemo::cli_gemm_bench(&a[2]),
         "nemo-bench" => nemo::cli_bench(&a[2]),

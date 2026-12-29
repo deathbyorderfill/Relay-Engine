@@ -2,7 +2,7 @@
 //! with the model's own 3-token MTP drafts (speculative decoding with exact verification), sampling.
 //! Scheduling: per pass either one prefill chunk of one sequence, or one verify step for every decoding sequence.
 use crate::cuda::DBuf;
-use crate::nemo::{Nemo, Row, SNAP, VOCAB};
+use super::nemo::{Nemo, Row, SNAP, VOCAB};
 use crate::server::{Engine, GenRequest, GenStats};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};

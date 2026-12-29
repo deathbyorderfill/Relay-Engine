@@ -50,6 +50,20 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 
 Both builds were measured on 2026-12-22 and averaged over two alternating rounds with several prompts per task (the 48K prompt and GSM8K: one run each). Earlier versions of this table used one prompt per task; on those, code and math came out higher than on average. Details: [model README](models/nemochonk-nano-95b/README.md).
 
+### NemoChonk Nano 95B-A7B, trellis weights ([`models/nemochonk-nano-95b-trellis/`](models/nemochonk-nano-95b-trellis/README.md))
+
+The same model as a separate, smaller build: about 43 GiB of weights in memory instead of 56, faster decoding, and level scores on GSM8K and MMLU-Pro. **[Weights, quantized by us](https://huggingface.co/sdworld/NemoChonk-Nano-95B-A7B-Trellis-Relay)** (49.7 GB).
+
+| Metric (Single DGX Spark GB10) | NVFP4 build | **Trellis build** |
+|---|---:|---:|
+| **Prose, 1 stream** (`T=1.0` / greedy) | 84.4 / 86.2 tok/s | **91.3 / 102.9 tok/s** |
+| **Code, 1 stream** | 97.4 / 105.0 tok/s | **116.2 / 124.8 tok/s** |
+| **Math, 1 stream** | 116.6 / 120.8 tok/s | **140.0 / 151.3 tok/s** |
+| **4 mixed streams, aggregate** | 158.3 / 161.8 tok/s | **185.5 / 209.8 tok/s** |
+| **GSM8K, all 1,319 questions** | 1,281 | **1,280** |
+
+Measured with one script on Preview weights (NVFP4 on 2026-12-27, trellis on 2026-12-29); the NVFP4 table above used other prompts.
+
 ### NemoChonk Flash 422B-A24B ([`models/nemochonk-flash-422b/`](models/nemochonk-flash-422b/README.md))
 
 **New: [2-bit weights](https://huggingface.co/sdworld/NemoChonk-Flash-422B-A24B-2bit-Relay)** (88 GiB): 46 tok/s over prose, code, math and editing (greedy), prefill about 1,280 tok/s. [How to run them](models/nemochonk-flash-422b/README.md#2-bit-weights).

@@ -99,7 +99,7 @@ pub struct Nemo {
     /// other weights fed the same input -> key
     t4: HashMap<u64, (String, usize, usize)>, cap: std::cell::RefCell<Option<HashMap<u64, (DBuf, usize, u64)>>>,
     cap_alias: std::cell::RefCell<HashMap<u64, u64>>, in_gemms: std::cell::Cell<bool>,
-    body: Option<crate::nemo_fq::Body>,
+    body: Option<super::nemo_fq::Body>,
     _dev: Device, pub s: Stream, _m: Module, f: HashMap<&'static str, Func>, w: Weights,
     /// name of the expert weights under trial (nemo-kl), empty = the loaded ones
     trial: std::cell::RefCell<String>,
@@ -199,8 +199,8 @@ impl Nemo {
         let nq_layers: std::collections::HashSet<String> = spec.iter().map(|s| s.0.to_string()).filter(|l| nqf(l).is_some()).collect();
         // NEMO_BODY=<dir>: the matrices of the main body with a file there come from it, in trellis codes
         let body_dir = std::env::var("NEMO_BODY").ok();
-        let mut body_names: Vec<String> = v.tensors.iter().filter(|t| t.name.starts_with("layers.") && t.shape.len() == 2 && t.name.ends_with(".weight") && t.name[7..].split('.').next().unwrap().parse::<usize>().unwrap() <= last_sub
-            && body_dir.as_ref().map_or(false, |d| PathBuf::from(d).join(format!("{}.bq", t.name)).exists())).map(|t| t.name.clone()).collect();
+        let mut body_names: Vec<String> = body_dir.as_ref().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".bq").map(String::from))
+            .filter(|n| n.starts_with("layers.") && n.ends_with(".weight") && !n.contains(".w_ab.") && n[7..].split('.').next().unwrap().parse::<usize>().map_or(false, |l| l <= last_sub)).collect();
         // w_ab = w_decay and w_beta of a state layer as one matrix of 96 outputs (no tensor of its own in the checkpoint)
         let abs: Vec<String> = body_names.iter().filter_map(|n| n.strip_suffix(".wq.weight").map(|a| format!("{a}.w_ab.weight"))).filter(|n| PathBuf::from(body_dir.as_ref().unwrap()).join(format!("{n}.bq")).exists()).collect(); body_names.extend(abs);
         // the products of one input in the order of their codes, so that equal codes share a launch
@@ -245,13 +245,15 @@ impl Nemo {
         if !nq.is_empty() { eprintln!("nemo: NEMO_NQ: {} layers with our own expert codes ({:.2} GB)", nq.len(), nq.values().map(|x| x.1.bytes).sum::<usize>() as f64 / 1e9); }
         let s = Stream::new()?;
         let body = if body_names.is_empty() { None } else {
-            let b = crate::nemo_fq::Body::load(body_dir.as_ref().unwrap(), &body_names, mmax, &s)?;
-            for n in body_names.iter().filter(|n| !n.contains(".w_ab.")) { let i = v.info(n).unwrap().clone(); let l = &b.mats[&b.names[n]]; if i.shape != [l.n, l.k] { return Err(format!("{n}.bq: wrong shape").into()); } w.map.insert(n.clone(), crate::weights::DTensor { ptr: b.names[n], info: i }); }
+            let b = super::nemo_fq::Body::load(body_dir.as_ref().unwrap(), &body_names, mmax, &s)?;
+            for n in body_names.iter().filter(|n| !n.contains(".w_ab.")) { let l = &b.mats[&b.names[n]];
+                // the published folder leaves out the tensors that these files replace
+                let i = v.info(n).cloned().unwrap_or_else(|| crate::safetensors::TensorInfo { name: n.clone(), dtype: crate::safetensors::DType::BF16, shape: vec![l.n, l.k], file: 0, offset: 0, nbytes: 0 }); if i.shape != [l.n, l.k] { return Err(format!("{n}.bq: wrong shape").into()); } w.map.insert(n.clone(), crate::weights::DTensor { ptr: b.names[n], info: i }); }
             eprintln!("nemo: NEMO_BODY: {} matrices of the main body in trellis codes ({:.2} GB)", body_names.len(), b.bytes as f64 / 1e9); Some(b) };
-        let m = Module::load(cuda::cubin("nemo"))?;
+        let m = Module::load(cuda::cubin("nemo_tr"))?;
         let mut f = HashMap::new();
         for k in KERNELS { f.insert(*k, m.func(k)?); }
-        let mpf = Module::load(cuda::cubin("nemo_pf"))?;
+        let mpf = Module::load(cuda::cubin("nemo_tr_pf"))?;
         for (k, sm) in PF_KERNELS { let fx = mpf.func(k)?; if *sm > 0 { fx.set_max_dyn_smem(*sm)?; } f.insert(*k, fx); }
         let mnq = Module::load(cuda::cubin("nemo_nq"))?;
         for (k, sm) in NQ_KERNELS { let fx = mnq.func(k)?; if *sm > 0 { fx.set_max_dyn_smem(*sm)?; } f.insert(*k, fx); }
@@ -571,7 +573,7 @@ impl Nemo {
         // draft_vocab.bin: token ids (u32) by falling frequency in model answers, prose, math, documentation and code
         let draft_head = match &head4 {
             Some((c, sc, _)) if env_usize("NEMO_DRAFT_FREQ", 32768) > 0 => {
-                let ids: Vec<u32> = include_bytes!("../draft_vocab.bin").chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).take(env_usize("NEMO_DRAFT_FREQ", 32768)).collect();
+                let ids: Vec<u32> = include_bytes!("../../nemochonk-nano-95b/draft_vocab.bin").chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).take(env_usize("NEMO_DRAFT_FREQ", 32768)).collect();
                 let ix: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
                 Some((crate::tc::gather_bytes(c.ptr, &ix, D / 2, &s)?, crate::tc::gather_bytes(sc.ptr, &ix, D / 16, &s)?, ids))
             }
