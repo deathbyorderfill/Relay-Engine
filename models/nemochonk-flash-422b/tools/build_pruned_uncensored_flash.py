@@ -12,7 +12,7 @@ import collections, concurrent.futures, ctypes, json, math, mmap, os, re, struct
 import numpy as np
 
 DIR = os.path.dirname(os.path.abspath(__file__))
-OUT_DIR = "/home/serverdestroyers/relay/weights/NemoChonk-Flash-422B-Uncensored-Pruned-NVFP2"
+OUT_DIR = os.path.expanduser("~/relay/weights/NemoChonk-Flash-422B-Uncensored-Pruned-NVFP2")
 TMP_DIR = os.path.join(OUT_DIR, "_tmp")
 
 XYLO_REPO = "Xylolabs/NemoChonk-Flash-422B-A24B-Preview-Uncensored"

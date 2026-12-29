@@ -1,0 +1,10 @@
+/target/
+/work/
+**/__pycache__/
+*.pyc
+*.log
+models/*/eval/gsm8k/
+models/*/eval/*.json
+models/*/eval/*.ids
+models/*/eval/*.txt
+models/*/bench/tp_*.json

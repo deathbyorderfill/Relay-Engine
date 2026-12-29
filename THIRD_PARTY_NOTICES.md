@@ -2,7 +2,8 @@
 
 ## FITQ
 
-Used in `models/nemochonk-flash-422b/kernels/flash_fq*` and `models/nemochonk-flash-422b/kernels/nemo_nqf.cu`. The decoders were written for this engine
+Used in `models/nemochonk-flash-422b/kernels/flash_fq*`, `models/nemochonk-flash-422b/kernels/nemo_nqf.cu`, and
+`fitq2.0/models/nemochonk-nano-95b/kernels/nemo_fq*` and `nemo_nq.cu`. The decoders were written for this engine
 from the format specification (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/); the order of the data was changed. Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
 
 ```

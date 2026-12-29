@@ -16,12 +16,12 @@ renderer, and the output-stream parser. Written 2026-12-17.
 
 Path shorthands used in `file:line` pointers:
 
-- `TEK` = `/home/serverdestroyers/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json`
+- `TEK` = `~/models/NemoChonk-Nano-95B-A7B-Preview/tekken.json`
   (sha256 `27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c`, 1,310,754 lines)
-- `CARD` = `/home/serverdestroyers/models/NemoChonk-Nano-95B-A7B-Preview/README.md`
-- `MC` = `/home/serverdestroyers/.cache/uv/archive-v0/4HJ_zmAL4KO9sDOR/mistral_common`
-- `REF` = `/tmp/claude-1000/s/572662617245/scratchpad/nemochonk/ref`
-- `FQ` = `/home/serverdestroyers/ferrite-qwen4/src`
+- `CARD` = `~/models/NemoChonk-Nano-95B-A7B-Preview/README.md`
+- `MC` = `<site-packages>/mistral_common`
+- `REF` = a local checkout of the reference implementation
+- `FQ` = `models/qwen4-35b-a3b/src`
 
 ### The main caveat: the available `mistral_common` is too old
 

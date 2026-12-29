@@ -5,7 +5,7 @@ routed experts (packed MXFP4), shared expert, dense MLP, trunk MXFP8 semantics, 
 The GDP mixer and the sparse attention + indexer are black boxes `mixer(x)` here.
 
 Reference paths are relative to
-`/tmp/claude-1000/s/572662617245/scratchpad/nemochonk/ref/`. Short names used below:
+`<reference checkout>/`. Short names used below:
 
 | Short | File |
 | --- | --- |

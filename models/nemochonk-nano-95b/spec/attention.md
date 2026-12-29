@@ -1,7 +1,7 @@
 # NemoChonk Nano — attention mixer (`*`): DSA sparse multi-query attention + top-k indexer
 
 Math spec for one `*` sublayer, prefill and decode. Paths are relative to
-`/tmp/claude-1000/s/572662617245/scratchpad/nemochonk/ref/`. Short names used below:
+`<reference checkout>/`. Short names used below:
 
 | short | file |
 |---|---|

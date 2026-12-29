@@ -11,7 +11,7 @@ from build_pruned_uncensored_flash import (
     XYLO_REPO, XYLO_URL, http_get, http_range, fetch_st_header, is_trunk_lm3, write_st
 )
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/home/serverdestroyers/relay/tools/flash_quant/_tmp_xylo_trunk_bf16.safetensors"
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/relay/tools/flash_quant/_tmp_xylo_trunk_bf16.safetensors")
 
 def main():
     t0 = time.time()

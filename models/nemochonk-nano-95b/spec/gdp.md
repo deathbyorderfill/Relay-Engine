@@ -4,10 +4,10 @@ Pattern symbol `M` (32 sublayers). Reference class: `MistralGDPAttention`.
 
 Path shorthand used in citations:
 
-- `ML5/` = `/tmp/claude-1000/s/572662617245/scratchpad/nemochonk/ref/vllm/models/mistral/mistral_large5/nvidia/`
-- `NS/`  = `/tmp/claude-1000/s/572662617245/scratchpad/nemochonk/ref/vllm/models/nemotron_shortcut/nvidia/` (sibling implementation, same recurrence, different checkpoint packing)
-- `T/`   = `/tmp/claude-1000/s/572662617245/scratchpad/nemochonk/ref/tests/models/`
-- `CFG`  = `/tmp/claude-1000/s/572662617245/scratchpad/nemochonk/ref/vllm/transformers_utils/configs/mistral.py`
+- `ML5/` = `<reference checkout>/vllm/models/mistral/mistral_large5/nvidia/`
+- `NS/`  = `<reference checkout>/vllm/models/nemotron_shortcut/nvidia/` (sibling implementation, same recurrence, different checkpoint packing)
+- `T/`   = `<reference checkout>/tests/models/`
+- `CFG`  = `<reference checkout>/vllm/transformers_utils/configs/mistral.py`
 
 Confidence marks: **[R]** read directly in the reference; **[X]** cross-checked in the sibling implementation or a test; **[I]** inferred, because the code that does it is NOT in the reference tree (see section 9).
 
