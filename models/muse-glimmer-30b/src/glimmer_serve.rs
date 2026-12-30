@@ -134,6 +134,7 @@ impl Server {
             salt: salt_of(body),
             images: vec![],
             client: None,
+            must: None,
         })
     }
 

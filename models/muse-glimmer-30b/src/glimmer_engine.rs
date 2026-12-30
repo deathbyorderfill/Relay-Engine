@@ -293,7 +293,7 @@ pub fn cli_bench(dir: &str, draft: &str, idsdir: &str, n: usize) -> R<()> {
     let run = |c: &mut Core, p: &[u32], temp: f32| -> R<(Vec<u32>, f64, u64, f64, String)> {
         let (tx, rx) = channel(); (c.t_draft, c.t_verify, c.t_absorb, c.rounds) = (0.0, 0.0, 0.0, 0); c.t_part = [0.0; 4];
         if !keep { for s in c.slots.iter_mut() { s.toks.clear(); } }
-        c.admit(Job { r: GenRequest { prompt: p.to_vec(), max_tokens: n, temperature: temp, stop_ids: vec![200001, 200008], top_p: 0.95, top_k: 64, seed: Some(seed.get()), min_p: 0.0, think_end: None, salt: 0, images: vec![], client: None },
+        c.admit(Job { r: GenRequest { prompt: p.to_vec(), max_tokens: n, temperature: temp, stop_ids: vec![200001, 200008], top_p: 0.95, top_k: 64, seed: Some(seed.get()), min_p: 0.0, think_end: None, salt: 0, images: vec![], client: None, must: None },
             out: tx, cancel: Arc::new(AtomicBool::new(false)), t0: Instant::now() })?;
         while c.busy() > 0 { c.step()?; }
         let (mut o, mut st) = (vec![], GenStats::default());

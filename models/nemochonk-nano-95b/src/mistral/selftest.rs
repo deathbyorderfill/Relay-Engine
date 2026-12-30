@@ -147,6 +147,42 @@ fn chat_examples(t: &mut Tally, tok: &Tekken) {
     ] { t.check(&format!("rejected: {name}"), render_ids(tok, body).is_err()); }
 }
 
+fn must(t: &mut Tally, tok: &Tekken) {
+    use crate::server::MustCall;
+    let c = &tok.ctl;
+    let stop = super::serve::stop_ids(tok);
+    let q = |name: Option<&str>, once: bool, in_think: bool| {
+        let mut call = vec![c.tool_calls];
+        if let Some(n) = name { tok.encode_into(n, &mut call); call.push(c.args); }
+        MustCall::new(c.think, c.think_end, stop.clone(), call, once, in_think)
+    };
+    let mut run = |name: &str, mut m: MustCall, sampled: &[u32], want: &str| {
+        let got: Vec<u32> = sampled.iter().map(|&x| m.pass(x)).collect();
+        t.eq(&format!("must call: {name}"), tok.show(&got), want.to_string());
+    };
+    let w = |s: &str| tok.encode_with_control(s);
+    run("text becomes a call", q(None, false, false), &w("Hello"), "[TOOL_CALLS]");
+    run("thinking stays, then a call", q(None, false, false), &w("[THINK]hm[/THINK]Hello"), "[THINK]hm[/THINK][TOOL_CALLS]");
+    run("a call of its own is left alone", q(None, false, false), &w("[THINK]hm[/THINK][TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{}</s>"), "[THINK]hm[/THINK][TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{}</s>");
+    run("an end inside the thinking closes it", q(None, false, false), &w("[THINK]hm</s></s>f[ARGS]"), "[THINK]hm[/THINK][TOOL_CALLS]f[ARGS]");
+    run("a call straight from the thinking", q(None, false, false), &w("[THINK]hm[TOOL_CALLS]f[ARGS]"), "[THINK]hm[TOOL_CALLS]f[ARGS]");
+    run("the prompt ends inside thinking", q(None, false, true), &w("hm[/THINK]</s>"), "hm[/THINK][TOOL_CALLS]");
+    run("an empty reply", q(None, false, false), &w("</s>"), "[TOOL_CALLS]");
+    run("no second thinking", q(None, false, false), &w("[THINK]hm[/THINK][THINK]"), "[THINK]hm[/THINK][TOOL_CALLS]");
+    let n = tok.encode("get_weather").len() + 2;
+    run("a fixed name", q(Some("get_weather"), true, false), &[vec![c.eos; n], w("{}[TOOL_CALLS]")].concat(), "[TOOL_CALLS]get_weather[ARGS]{}</s>");
+    run("one tool may be called twice", q(Some("get_weather"), false, false), &[vec![c.eos; n], w("{}[TOOL_CALLS]")].concat(), "[TOOL_CALLS]get_weather[ARGS]{}[TOOL_CALLS]");
+    const F: &str = r#""tools": [{"function": {"name": "f"}}, {"function": {"name": "g"}}]"#;
+    let ask = |b: String| chat::must_call(&Json::parse(&b).unwrap_or(Json::Null));
+    t.eq("tool_choice required", ask(format!(r#"{{{F}, "tool_choice": "required"}}"#)), Ok(Some(None)));
+    t.eq("tool_choice any", ask(format!(r#"{{{F}, "tool_choice": "any"}}"#)), Ok(Some(None)));
+    t.eq("tool_choice g", ask(format!(r#"{{{F}, "tool_choice": {{"type": "function", "function": {{"name": "g"}}}}}}"#)), Ok(Some(Some("g".into()))));
+    for c in ["\"auto\"", "\"none\"", "null"] { t.eq(&format!("tool_choice {c}"), ask(format!(r#"{{{F}, "tool_choice": {c}}}"#)), Ok(None)); }
+    t.eq("no tool_choice", ask(format!("{{{F}}}")), Ok(None));
+    t.check("required without tools is refused", ask(r#"{"tool_choice": "required"}"#.into()).is_err());
+    t.check("an unknown function is refused", ask(format!(r#"{{{F}, "tool_choice": {{"type": "function", "function": {{"name": "h"}}}}}}"#)).is_err());
+}
+
 /// One step of a scripted reply: a control token, or text encoded to tokens.
 enum S<'a> { C(u32), T(&'a str) }
 use S::{C, T};
@@ -243,6 +279,7 @@ pub fn run(model_dir: &str, vector_file: Option<&str>) -> Result<(), Box<dyn std
     section("round trip", &mut t, &mut |t| roundtrip(t, &tok));
     section("chat rendering", &mut t, &mut |t| chat_examples(t, &tok));
     section("output parser", &mut t, &mut |t| parser(t, &tok));
+    section("must call", &mut t, &mut |t| must(t, &tok));
     match vector_file { Some(p) => vectors(&mut t, &tok, p)?, None => println!("vectors: skipped (pass a vector file as the second argument)") }
     println!("mistral-test: {} passed, {} failed", t.pass, t.fail);
     if t.fail > 0 { return Err(format!("{} self-tests failed", t.fail).into()); }

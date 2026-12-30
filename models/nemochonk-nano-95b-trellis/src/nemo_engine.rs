@@ -212,7 +212,11 @@ fn send(s: &mut Seq, t: u32) -> bool {
     let _ = s.job.out.send(Ev::Tok(t));
     !(s.job.r.stop_ids.contains(&t) || s.gen >= s.job.r.max_tokens)
 }
-fn draw(s: &mut Seq, c: &[(u32, f32)]) -> u32 { let r = &s.job.r; sample(c, r.temperature, r.top_p, r.top_k, r.min_p, &mut s.rng) }
+fn draw(s: &mut Seq, c: &[(u32, f32)]) -> u32 {
+    let r = &mut s.job.r;
+    let t = sample(c, r.temperature, r.top_p, r.top_k, r.min_p, &mut s.rng);
+    match &mut r.must { Some(q) => q.pass(t), None => t }
+}
 
 /// Which drafts are worth verifying. One more row costs a pass about ROW_MS, one more draft step STEP_MS; a token is worth the
 /// time the engine spends per token (a fixed estimate from the number of decoding sequences, so drafting never depends on

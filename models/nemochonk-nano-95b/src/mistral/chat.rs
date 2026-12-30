@@ -119,6 +119,21 @@ fn tools_json(tools: &[Json]) -> Result<String, String> {
     Ok(py_dumps(&Json::Arr(out)))
 }
 
+/// Does `tool_choice` oblige the reply to call a tool? `Some(None)`: any of them (`required`, or Mistral's `any`);
+/// `Some(Some(name))`: this function. Errors are messages for a 400 response.
+pub fn must_call(body: &Json) -> Result<Option<Option<String>>, String> {
+    let names: Vec<&str> = body.get("tools").and_then(|x| x.as_arr()).unwrap_or(&[]).iter().filter_map(|t| t.get("function")?.get("name")?.as_str()).collect();
+    match body.get("tool_choice") {
+        Some(Json::Str(c)) if c == "required" || c == "any" => if names.is_empty() { Err(format!("tool_choice `{c}` needs at least one tool")) } else { Ok(Some(None)) },
+        Some(c @ Json::Obj(_)) => match c.get("function").and_then(|f| f.get("name")).and_then(|x| x.as_str()) {
+            Some(n) if names.contains(&n) => Ok(Some(Some(n.to_string()))),
+            Some(n) => Err(format!("tool_choice names `{n}`, which is not among the tools")),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
 /// Parse, validate and merge the request's messages.
 fn normalize(messages: &[Json], continue_final: bool) -> Result<Vec<Msg>, String> {
     if messages.is_empty() { return Err("messages must be a non-empty list".into()); }

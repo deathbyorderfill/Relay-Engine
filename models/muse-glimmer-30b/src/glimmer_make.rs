@@ -104,7 +104,7 @@ pub fn cli_make(dir: &str, draft: &str, texts: &[String]) -> R<()> {
     let rows = |c: &mut Core, list: Vec<&Vec<u32>>| -> R<Vec<u16>> {
         c.d.as_ref().unwrap().seen.replace(Some(vec![])); let mut next = list.iter().enumerate(); let mut left = list.len();
         while left > 0 || c.busy() > 0 {
-            while c.busy() < 4 { let Some((i, p)) = next.next() else { break }; left -= 1; let r = GenRequest { prompt: p.to_vec(), max_tokens: 700, temperature: 1.0, stop_ids: vec![200001, 200008], top_p: 0.95, top_k: 64, seed: Some(i as u64), min_p: 0.0, think_end: None, salt: i as u64 + 1, images: vec![], client: None };
+            while c.busy() < 4 { let Some((i, p)) = next.next() else { break }; left -= 1; let r = GenRequest { prompt: p.to_vec(), max_tokens: 700, temperature: 1.0, stop_ids: vec![200001, 200008], top_p: 0.95, top_k: 64, seed: Some(i as u64), min_p: 0.0, think_end: None, salt: i as u64 + 1, images: vec![], client: None, must: None };
                 c.admit(Job { r, out: std::sync::mpsc::channel().0, cancel: Arc::new(AtomicBool::new(false)), t0: std::time::Instant::now() })?; }
             c.step()?; }
         Ok(c.d.as_ref().unwrap().seen.take().unwrap()) };

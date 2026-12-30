@@ -31,7 +31,43 @@ pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub tempera
                        pub images: Vec<ImageInput>,
                        /// The client's connection: an engine checks it while no tokens flow (queue, prefill) and drops the
                        /// request when the client has gone. None = nobody to watch.
-                       pub client: Option<std::sync::Arc<TcpStream>> }
+                       pub client: Option<std::sync::Arc<TcpStream>>,
+                       /// The reply has to call a tool (`tool_choice`); engines pass every sampled token through it.
+                       pub must: Option<MustCall> }
+/// Makes a reply call a tool. Thinking stays free; the token after it (or the first one, without thinking) becomes the
+/// opener of a call, whatever was sampled, and with a fixed function its name follows. The arguments are the model's own.
+#[derive(Clone, Debug)]
+pub struct MustCall {
+    think: u32, think_end: u32, stop: Vec<u32>,
+    /// the opener, then the function's name and what ends it when the function is fixed
+    call: Vec<u32>, at: usize,
+    /// a named function: one call and no more
+    once: bool, fresh: bool, thinking: bool,
+}
+impl MustCall {
+    /// `call` = opener [+ name + end of name]; `in_think`: the prompt ends inside an open thinking block.
+    pub fn new(think: u32, think_end: u32, stop: Vec<u32>, call: Vec<u32>, once: bool, in_think: bool) -> MustCall {
+        MustCall { think, think_end, stop, call, at: 0, once, fresh: true, thinking: in_think }
+    }
+    /// The token to send in place of the sampled token `t`.
+    pub fn pass(&mut self, t: u32) -> u32 {
+        let fresh = std::mem::take(&mut self.fresh);
+        if self.at == self.call.len() {
+            // a second call where one function was asked for: the reply ends
+            return if self.once && t == self.call[0] { self.stop.first().copied().unwrap_or(t) } else { t };
+        }
+        if self.at == 0 {
+            if fresh && !self.thinking && t == self.think { self.thinking = true; return t; }
+            if self.thinking {
+                if t == self.think_end || self.stop.contains(&t) { self.thinking = false; return self.think_end; }
+                if t != self.call[0] { return t; }
+                self.thinking = false;
+            }
+        }
+        self.at += 1;
+        self.call[self.at - 1]
+    }
+}
 impl GenRequest {
     pub fn client_gone(&self) -> bool { self.client.as_deref().map_or(false, peer_gone) }
 }
@@ -211,7 +247,7 @@ impl Server {
                              top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(0.95) as f32,
                              top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(20),
                              seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64), min_p: 0.0,
-                             think_end: if eff != "off" { self.think_end } else { None }, salt: salt_of(&body), images: vec![], client: None };
+                             think_end: if eff != "off" { self.think_end } else { None }, salt: salt_of(&body), images: vec![], client: None, must: None };
         let thinking = eff != "off";
         let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
         let tools = body.get("tools").and_then(|x| x.as_arr()).unwrap_or(&[]);
@@ -442,7 +478,7 @@ impl Server {
             top_p: body.get("top_p").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
             top_k: body.get("top_k").and_then(|x| x.as_i64()).map(|k| if k <= 0 { 0 } else { k as usize }).unwrap_or(0),
             seed: body.get("seed").and_then(|x| x.as_i64()).map(|x| x as u64),
-            min_p: 0.0, think_end: None, salt: salt_of(&body), images: vec![], client: None,
+            min_p: 0.0, think_end: None, salt: salt_of(&body), images: vec![], client: None, must: None,
         };
         let req_num = REQ_ID.fetch_add(1, Ordering::Relaxed);
         let id = format!("cmpl-ferrite{:016x}", req_num);

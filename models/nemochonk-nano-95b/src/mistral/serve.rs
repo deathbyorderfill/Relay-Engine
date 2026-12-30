@@ -5,7 +5,7 @@ use super::chat;
 use super::parse::{Ev, Parser};
 use super::tok::Tekken;
 use crate::json::{py_dumps, Json};
-use crate::server::{err_body, now, obj, read_req, respond, s, salt_of, Detok, Engine, GenRequest, GenStats, StopScan, REQ_ID};
+use crate::server::{err_body, now, obj, read_req, respond, s, salt_of, Detok, Engine, GenRequest, GenStats, MustCall, StopScan, REQ_ID};
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -142,7 +142,18 @@ impl Server {
             salt: salt_of(body),
             images: vec![],
             client: None,
+            must: None,
         })
+    }
+
+    /// What `tool_choice` asks of the reply. With a single tool its name is settled as well.
+    fn must(&self, body: &Json, in_think: bool) -> Result<Option<MustCall>, String> {
+        let Some(want) = chat::must_call(body)? else { return Ok(None) };
+        let (c, once) = (&self.tok.ctl, want.is_some());
+        let only = match body.get("tools").and_then(|x| x.as_arr()) { Some([t]) => t.get("function").and_then(|f| f.get("name")).and_then(|x| x.as_str()).map(String::from), _ => None };
+        let mut call = vec![c.tool_calls];
+        if let Some(name) = want.or(only) { self.tok.encode_into(&name, &mut call); call.push(c.args); }
+        Ok(Some(MustCall::new(c.think, c.think_end, stop_ids(&self.tok), call, once, in_think)))
     }
 
     fn tokenize(&self, w: &mut TcpStream, body: &Json) -> std::io::Result<()> {
@@ -158,6 +169,7 @@ impl Server {
             let mut g = self.gen_request(body, p.ids, DEFAULT_MAX_TOKENS)?;
             g.images = p.images;
             g.client = w.try_clone().ok().map(Arc::new);
+            g.must = self.must(body, p.open_think)?;
             Ok((g, p.open_think))
         }) {
             Ok(x) => x,
@@ -311,7 +323,8 @@ impl Engine for ScriptEngine {
             }
         }
         ids.push(c.eos);
-        let n = ids.iter().take(r.max_tokens).take_while(|&&t| emit(t)).count();
+        let mut must = r.must.clone();
+        let n = ids.iter().take(r.max_tokens).take_while(|&&t| emit(match &mut must { Some(q) => q.pass(t), None => t })).count();
         Ok(GenStats { decode_s: t0.elapsed().as_secs_f64(), rounds: n as u64, ..Default::default() })
     }
 }

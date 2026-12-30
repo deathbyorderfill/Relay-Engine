@@ -164,6 +164,8 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             Ok(v) => v[0],
             Err(e) => { let _ = job.out.send(Ev::Err(e)); continue; }
         };
+        let mut must = r.must.clone();
+        if let Some(q) = &mut must { next_tok = q.pass(next_tok); }
         let t_first = Instant::now();
         let mut gen = 1usize;
         let mut rounds = 0u64;
@@ -205,7 +207,7 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             let mut acc = 1usize;
             let mut stop = false;
             loop {
-                let t = preds[acc - 1];
+                let t = match &mut must { Some(q) => q.pass(preds[acc - 1]), None => preds[acc - 1] };
                 let _ = job.out.send(Ev::Tok(t));
                 history.push(t);
                 gen += 1;
@@ -282,7 +284,7 @@ mod client_gone_tests {
     }
     fn req(client: TcpStream) -> GenRequest {
         GenRequest { prompt: vec![1, 2, 3], max_tokens: 4, temperature: 0.0, stop_ids: vec![], top_p: 1.0, top_k: 0, seed: None, min_p: 0.0,
-                     think_end: None, salt: 0, images: vec![], client: Some(Arc::new(client)) }
+                     think_end: None, salt: 0, images: vec![], client: Some(Arc::new(client)), must: None }
     }
     /// A stand-in for the GPU thread: "reads the prompt" for `ms` unless cancelled, then sends one token.
     fn engine(ms: u64) -> (FlashEngine, Receiver<bool>) {
