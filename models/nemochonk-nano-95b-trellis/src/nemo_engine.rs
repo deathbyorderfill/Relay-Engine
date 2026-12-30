@@ -69,8 +69,8 @@ struct Seq {
     job: Job, t0: Instant, slot: usize, fed: usize, gen: usize, rng: Rng, t_first: Option<Instant>, cached: usize,
     /// sampled, already sent, not yet run through the backbone; `drafts` (linear) or `tree` (branching) are the MTP guesses after it
     next: Option<u32>, drafts: Vec<u32>, dprob: Vec<f32>, tree: Vec<DraftNode>, out: Vec<u32>, used_id: u64, look: Lookup,
-    /// the prompt's `keys`, and where to put an extra save point while reading it (0 = nowhere)
-    key: Vec<u64>, cut: usize,
+    /// the prompt's `keys`, and where to leave save points while reading it
+    key: Vec<u64>, marks: Vec<(usize, u8)>,
     /// resumed exactly at a save point: its last hidden state is row 0 of the backbone output until sampled
     at_ck: bool, rounds: u64, drafted: u64, accepted: u64,
     /// embeddings `[N_img_tokens, 3072]` BF16 on GPU of the pictures still to be read, and their `[IMG]` prompt positions
@@ -97,6 +97,25 @@ impl Lookup {
 struct Hist { key: Vec<u64>, busy: bool, salt: u64, used: u64 }
 
 const IMG: u32 = 10;
+/// Tokens a message of a user or of a tool begins with.  Text in a message never becomes one of these.
+const STARTS: [u32; 2] = [3, 7];
+/// Where a prompt is worth a save point while it is read (tokens read, `keep` of `Save`), ascending: the end of the
+/// instructions, which the next new chat shares; where the last messages begin; and at growing distances from the end, so
+/// that a different last sentence does not cost the whole text again.  `cut`: see `Place`.
+fn marks(p: &[u32], cut: usize) -> Vec<(usize, u8)> {
+    let n = p.len();
+    let starts: Vec<usize> = (32..n).filter(|&i| STARTS.contains(&p[i])).collect();
+    let mut v: Vec<(usize, u8)> = starts.iter().rev().take(3).map(|&i| (i, 0)).collect();
+    if let Some(&i) = starts.first() { if i >= 256 { v.push((i, 2)); } }
+    if cut > 0 { v.push((cut, 1)); }
+    v.extend([64, 256, 1024, 4096].iter().filter(|&&b| n > b + b / 2).map(|&b| (n - b, 0)));
+    // of marks closer than 32 tokens one is enough: the one to keep longest, else the earlier
+    v.sort_by_key(|&(l, k)| (std::cmp::Reverse(k), l));
+    let mut out: Vec<(usize, u8)> = vec![];
+    for x in v { if out.iter().all(|y| y.0.abs_diff(x.0) >= 32) { out.push(x); } }
+    out.sort();
+    out
+}
 /// One key per prompt token to compare prompts by: the token, or for an `[IMG]` token the picture it belongs to. So two
 /// prompts are the same up to where a picture differs, and a picture added later changes nothing before it.
 fn keys(prompt: &[u32], images: &[(u64, usize)]) -> Vec<u64> {
@@ -527,9 +546,10 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             if n == 0 { m.reset_slot(si)?; } else { m.fork(from, si, n)?; }
             let h = &mut hist[si];
             h.key.clear(); h.key.extend_from_slice(&key[..n]);
+            let marks = marks(&j.r.prompt, cut);
             clock += 1; h.busy = true; h.salt = j.r.salt; h.used = clock;
             let seed = j.r.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ clock.wrapping_mul(0x9E3779B97F4A7C15));
-            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![], dprob: vec![], tree: vec![], out: vec![], used_id: clock, look: Lookup::default(), key, cut,
+            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![], dprob: vec![], tree: vec![], out: vec![], used_id: clock, look: Lookup::default(), key, marks,
                 at_ck: n > 0, rounds: 0, drafted: 0, accepted: 0, img_embs, img_pos });
         }
         if seqs.is_empty() { continue; }
@@ -566,10 +586,9 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             let i = pf.unwrap();
             let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
             // large chunks are faster; while other sequences are decoding, smaller ones keep their pauses short
-            let mut n = (plen - fed).min(if dec.is_empty() { m.mmax } else { m.mmax.min(shared_chunk) });
-            let cut = seqs[i].cut;
-            if fed < cut && cut < fed + n { n = cut - fed; }
+            let n = (plen - fed).min(if dec.is_empty() { m.mmax } else { m.mmax.min(shared_chunk) });
             let rows: Vec<Row> = (0..n).map(|k| Row { slot: si, tok: seqs[i].job.r.prompt[fed + k], pos: fed + k }).collect();
+            m.cuts_for(&rows, &seqs[i].marks)?;
             if let Some(buf) = &seqs[i].img_embs {
                 let mut src_idx = vec![];
                 let mut dst_row = vec![];
@@ -584,6 +603,7 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             } else {
                 m.forward(&rows)?;
             }
+            m.cuts_done(si)?;
             seqs[i].fed += n;
             let done = seqs[i].fed == plen;
             // MTP cache for every position whose successor is a prompt token
@@ -608,7 +628,7 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             }
             hist[si].key.extend_from_slice(&seqs[i].key[fed..fed + n]);
             let last = m.slots[si].saves.last().map_or(0, |x| x.len);
-            if done || fed + n == cut || fed + n - last >= gap { m.save(si, n - 1, fed + n == cut)?; }
+            if done || fed + n - last >= gap { m.save(si, n - 1, 0)?; }
             if done {
                 seqs[i].img_embs = None;
                 seqs[i].img_pos.clear();
@@ -790,6 +810,16 @@ mod place_tests {
         assert_eq!(place(&v, &[vec![8192, 10_000], vec![100]], &k(0, 1, 90), 0), Some(Place { to: 1, from: 1, n: 0, cut: 0 }));
         let mut v = v; v[0].salt = 7;
         assert_eq!(place(&v, &[vec![8192, 10_000], vec![100]], &k(10_000, 1, 90), 0), Some(Place { to: 1, from: 1, n: 0, cut: 0 }), "another salt shares nothing");
+    }
+    #[test]
+    fn marks_lie_where_prompts_part() {
+        let mut p = vec![50u32; 7000]; p[0] = 1; p[1000] = 3; p[4000] = 3;
+        assert_eq!(marks(&p, 0), [(1000, 2), (2904, 0), (4000, 0), (5976, 0), (6744, 0), (6936, 0)]);
+        assert_eq!(marks(&p, 1010), [(1000, 2), (2904, 0), (4000, 0), (5976, 0), (6744, 0), (6936, 0)], "close to another one");
+        assert_eq!(marks(&p, 3200)[2], (3200, 1));
+        assert_eq!(marks(&[1, 3, 9, 4], 0), []);
+        let many: Vec<u32> = (0..60_000).map(|i| if i % 500 == 499 { 7 } else { 50 }).collect();
+        assert!(marks(&many, 30_000).len() <= super::super::nemo::CUTS);
     }
     #[test]
     fn pictures_count_where_they_stand() {

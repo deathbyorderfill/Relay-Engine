@@ -46,7 +46,25 @@ NEMO_MAXPOS=262144 models/nemochonk-nano-95b-trellis/scripts/serve.sh [addr] [--
 
 The download is complete; the original model is not needed. `NEMO_WEIGHTS` chooses another folder. The API model name is `nemochonk-nano`, as for the NVFP4 build.
 
+## Text that was read before
+While a prompt is read, the state after chosen tokens is written down on the way, without stopping: at the end of the instructions, where the last
+messages begin, and 64, 256, 1,024 and 4,096 tokens before the end. A later request goes on from the last of these points it shares, so a change
+costs about as much as it lies back from the end.
+
+| Time to the first word, one request | Before | Now |
+|---|---:|---:|
+| 8K text, asked another question | 1,702 ms | **66 ms** |
+| 32K text, asked another question | 1,786 ms | **73 ms** |
+| Second new chat with the same 6K instructions | 1,353 ms | **37 ms** |
+
+Reading a text for the first time is as fast as before. 110 questions asked from a save point and again from the start gave the same 110 answers.
+Each of the `NEMO_SLOTS` conversations keeps up to `NEMO_SAVES` (16) save points of about 28 MB. The end of the instructions is never given up; the
+others thin out with their distance from the end.
+
+`NEMO_SLOTS` is 4 by default. With 8 requests at once, 8 slots give 262-274 tok/s in total and 4 slots 207 (the rest wait); one of 4 running requests gets
+about 55 tok/s, one of 8 about 37.
+
 The tokenizer, chat format, HTTP server, picture encoder and draft vocabulary are shared with [`nemochonk-nano-95b`](../nemochonk-nano-95b/).
-Checks: `relay nemo-trellis-selftest <weights> <ids>`, `relay nemo-trellis-score <weights> <ids> [out]`.
+Checks: `relay nemo-trellis-selftest <weights> <ids>`, `relay nemo-trellis-cutcheck <weights> <ids>` (save points), `relay nemo-trellis-score <weights> <ids> [out]`.
 
 The trellis code books come from [FITQ](https://github.com/Morrowmake/fitq); see [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).

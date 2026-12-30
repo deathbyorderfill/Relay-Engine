@@ -370,7 +370,9 @@ __device__ __forceinline__ float red8s(float x) { x += __shfl_xor_sync(0xfffffff
 extern "C" __global__ void __launch_bounds__(64 + 32 * REC_H) np_rec(const bf16* __restrict__ U, int ldu, const bf16* __restrict__ AB, int ldab, const uint64_t* __restrict__ tails,
                                       const bf16* __restrict__ Wq, const bf16* __restrict__ Wk, const bf16* __restrict__ Wv,
                                       const float* __restrict__ A_log, const float* __restrict__ dt_bias,
-                                      const int* __restrict__ gfirst, const int* __restrict__ gcnt, const uint64_t* __restrict__ gstate, float* __restrict__ YB) { PDL_ENTRY
+                                      const int* __restrict__ gfirst, const int* __restrict__ gcnt, const uint64_t* __restrict__ gstate, float* __restrict__ YB,
+                                      // save points inside the pass: the state after row cutr[i] (ascending, nc of them) also goes to cutd[i] + coff
+                                      const int* __restrict__ cutr, const uint64_t* __restrict__ cutd, int nc, int coff) { PDL_ENTRY
     __shared__ __align__(16) RecBuf buf[2];
     const int h = blockIdx.x >> 1, gr = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, vb = (blockIdx.x & 1) * 32;
     const int r0 = gfirst[gr], cnt = gcnt[gr];
@@ -453,6 +455,7 @@ extern "C" __global__ void __launch_bounds__(64 + 32 * REC_H) np_rec(const bf16*
     float4* S4 = reinterpret_cast<float4*>(reinterpret_cast<float*>(gstate[gr]) + (size_t)h * 8192 + v * 128 + half * 64);
 #pragma unroll
     for (int i = 0; i < 16; i++) { const float4 f = S4[i]; s[4 * i] = f.x; s[4 * i + 1] = f.y; s[4 * i + 2] = f.z; s[4 * i + 3] = f.w; }
+    int ci = 0, nx = nc > 0 ? cutr[0] : -1;
     __syncthreads();
     for (int c0 = 0; c0 < cnt; c0 += RT) {
         const RecBuf& B = buf[(c0 / RT) & 1];
@@ -482,6 +485,12 @@ extern "C" __global__ void __launch_bounds__(64 + 32 * REC_H) np_rec(const bf16*
                     const float o = B2F(F2B(d * 0.08838834764831845f));
                     YB[(size_t)(r0 + c0 + tt) * 1536 + h * 64 + v] = o * B.gt[tt][vl];
                 }
+            }
+            if (r0 + c0 + tt == nx) {
+                float4* C4 = reinterpret_cast<float4*>(reinterpret_cast<float*>(cutd[ci] + (uint64_t)coff) + (size_t)h * 8192 + v * 128 + half * 64);
+#pragma unroll
+                for (int i = 0; i < 16; i++) C4[i] = make_float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
+                ci++; nx = ci < nc ? cutr[ci] : -1;
             }
         }
         __syncthreads();

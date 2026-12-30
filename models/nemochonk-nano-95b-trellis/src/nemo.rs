@@ -51,17 +51,29 @@ pub struct Slot { tails: DBuf, s: DBuf, k: DBuf, v: DBuf, ik: DBuf, pub len: usi
     /// save points in `ck`, ascending by length: each the recurrent (GDP) state after `len` tokens and the final hidden state
     /// of token len-1. The attention caches need no copy: the positions below a save point stay as they were.
     pub saves: Vec<Save>, ck: DBuf, snap_s: DBuf, snap_t: DBuf }
-/// `at`: place in the slot's `ck` buffer. `keep`: where another prompt went a different way, so a likely place to return to.
+/// `at`: place in the slot's `ck` buffer. `keep`: 0, or 1 = where another prompt went a different way, so a likely place to
+/// return to, or 2 = the end of the instructions, which every new chat shares: never given up.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Save { pub len: usize, at: usize, keep: bool }
+pub struct Save { pub len: usize, at: usize, keep: u8 }
 const CK_BYTES: usize = T_BYTES + S_BYTES + D * 2;
 /// NEMO_SAVES: save points per slot (about 28 MB each)
 fn max_saves() -> usize { env_usize("NEMO_SAVES", 16).max(1) }
-/// Which save point to give up when all are taken: the one whose neighbours are closest together, never the last (the end
-/// of the newest prompt); one marked `keep` counts as four times as far from its neighbours.
+/// Most save points one pass can leave behind.
+pub const CUTS: usize = 10;
+/// Which save point to give up when all are taken: the one whose neighbours are closest together for how far it lies from
+/// the end, never the last (the end of the newest prompt). So the ones left are dense near the end and thin out before it:
+/// whatever is changed, reading again costs in proportion to how far back the change is. `keep` 1 counts four times.
 fn spare(v: &[Save]) -> usize {
-    let gap = |i: usize| (v[i + 1].len - if i == 0 { 0 } else { v[i - 1].len }) * if v[i].keep { 4 } else { 1 };
-    (0..v.len().saturating_sub(1)).min_by_key(|&i| gap(i)).unwrap_or(0)
+    let end = v.last().map_or(0, |x| x.len);
+    let worth = |i: usize| (v[i + 1].len - if i == 0 { 0 } else { v[i - 1].len }) as f64 / (end - v[i].len + 64) as f64 * match v[i].keep { 0 => 1.0, 1 => 4.0, _ => 1e9 };
+    (0..v.len().saturating_sub(1)).min_by(|&a, &b| worth(a).partial_cmp(&worth(b)).unwrap()).unwrap_or(0)
+}
+/// Add a save point after `len` tokens to the list (lengths ascend; the same length again takes over its place).
+fn add_save(v: &mut Vec<Save>, max: usize, len: usize, keep: u8) {
+    let old = match v.last() { Some(x) if x.len == len => v.pop(), _ if v.len() >= max => { let k = spare(v); Some(v.remove(k)) } _ => None };
+    let at = old.map(|x| x.at).unwrap_or_else(|| (0..max).find(|a| v.iter().all(|x| x.at != *a)).unwrap());
+    let keep = keep.max(old.map_or(0, |x| if x.len == len { x.keep } else { 0 }));
+    v.push(Save { len, at, keep });
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Row { pub slot: usize, pub tok: u32, pub pos: usize }
@@ -140,6 +152,8 @@ pub struct Nemo {
     // g4_min: decode passes of at least this many (and < 32) rows use the long-run multiply, which is faster there but rounds differently from
     // the 1-4 row kernels. g4_mode 1 (default): only when two or more sequences share the pass, so a request that runs alone does not depend
     // on how many rows a pass has; 0: never; 2: always. The MTP head may always use it: drafts do not change the output.
+    /// save points the next pass writes on its way (row of the pass, place in the slot's `ck`), and their lists on the GPU
+    cuts: Vec<(usize, usize)>, cutr: DBuf, cutd: DBuf,
     pf: usize, dk: usize, g4_min: usize, g4_mode: usize, g4_on: std::cell::Cell<bool>, ovl_pf: bool, skip_max: i32, _mpf: Module, _mnq: Module, _nq_bufs: Vec<DBuf>,
     /// nemo-decbench: kernels left out of the pass (their cost = the wall time saved; results are then meaningless)
     skip: std::cell::RefCell<Vec<String>>,
@@ -589,7 +603,7 @@ impl Nemo {
         let (img_ovr_src, img_ovr_dst) = (DBuf::new(mmax * 4)?, DBuf::new(mmax * 4)?);
         let stage = std::cell::RefCell::new(cuda::Pinned::new(128 * 1024)?);
         let pf = env_usize("NEMO_PF", 0xFFFF);
-        Ok(Nemo { body, _mnq: mnq, _nq_bufs: nq_bufs, trial: Default::default(), pf, ovl_pf: env_bool("NEMO_OVERLAP_PF", true), skip_max: env_usize("NEMO_SKIP_MAX", 32) as i32, g4_min: env_usize("NEMO_G4_MIN", 5), g4_mode: env_usize("NEMO_G4", 1), g4_on: Default::default(), skip: Default::default(), dk: env_usize("NEMO_DK", 0xFFFF), _mpf: mpf, cache_only: std::cell::Cell::new(false), t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
+        Ok(Nemo { body, _mnq: mnq, _nq_bufs: nq_bufs, trial: Default::default(), cuts: vec![], cutr: z(CUTS * 4)?, cutd: z(CUTS * 8)?, pf, ovl_pf: env_bool("NEMO_OVERLAP_PF", true), skip_max: env_usize("NEMO_SKIP_MAX", 32) as i32, g4_min: env_usize("NEMO_G4_MIN", 5), g4_mode: env_usize("NEMO_G4", 1), g4_on: Default::default(), skip: Default::default(), dk: env_usize("NEMO_DK", 0xFFFF), _mpf: mpf, cache_only: std::cell::Cell::new(false), t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
             cap_alias: std::cell::RefCell::new(HashMap::new()), in_gemms: std::cell::Cell::new(false), fp4, _fp4_bufs: fp4_bufs, s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
             head4, slack4: std::env::var("NEMO_SLACK4").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0), head2, slack2: std::env::var("NEMO_SLACK2").ok().and_then(|x| x.parse().ok()).unwrap_or(8.5), head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), tree_on: std::cell::Cell::new(false), pass: std::cell::Cell::new(None), dense_ctx,
             draft_vocab, draft_head, frequent,
@@ -605,19 +619,39 @@ impl Nemo {
     pub fn reset_slot(&mut self, i: usize) -> R<()> { let sl = &mut self.slots[i]; sl.tails.zero()?; sl.s.zero()?; sl.len = 0; sl.saves.clear(); Ok(()) }
     /// Add a save point to slot `i` at its present end, which must be the last forward's row `row`: a later request that
     /// shares the tokens up to here can go on from it.
-    pub fn save(&mut self, i: usize, row: usize, keep: bool) -> R<()> {
-        let (max, len) = (max_saves(), self.slots[i].len);
-        let v = &mut self.slots[i].saves;
-        let old = match v.last() { Some(x) if x.len == len => v.pop(), _ if v.len() >= max => { let k = spare(v); Some(v.remove(k)) } _ => None };
-        let at = old.map(|x| x.at).unwrap_or_else(|| (0..max).find(|a| v.iter().all(|x| x.at != *a)).unwrap());
-        let keep = keep || old.map_or(false, |x| x.len == len && x.keep);
+    pub fn save(&mut self, i: usize, row: usize, keep: u8) -> R<()> {
+        let len = self.slots[i].len;
+        add_save(&mut self.slots[i].saves, max_saves(), len, keep);
         let sl = &self.slots[i];
+        let at = sl.saves.last().unwrap().at;
         let p = sl.ck.ptr + (at * CK_BYTES) as u64;
         cuda::copy_d2d(p, sl.tails.ptr, T_BYTES, &self.s)?;
         cuda::copy_d2d(p + T_BYTES as u64, sl.s.ptr, S_BYTES, &self.s)?;
         cuda::copy_d2d(p + (T_BYTES + S_BYTES) as u64, self.b.hfin.ptr + (row * D * 2) as u64, D * 2, &self.s)?;
+        self.s.sync()
+            .map_err(|e| e.into())
+    }
+    /// The save points `want` (tokens read, keep; ascending) for the next pass, which reads `rows` for one sequence: the pass
+    /// writes the state down as it goes by, so they cost next to nothing and change nothing in the result. Ends of the pass
+    /// and passes too short for the prompt kernels are left out. Follow the pass with `cuts_done`.
+    pub fn cuts_for(&mut self, rows: &[Row], want: &[(usize, u8)]) -> R<()> {
+        self.cuts.clear();
+        let (Some(a), Some(z)) = (rows.first(), rows.last()) else { return Ok(()) };
+        if self.pf & PF_REC == 0 || rows.len() < TC_MIN || a.slot != z.slot { return Ok(()); }
+        let v = &mut self.slots[a.slot].saves;
+        for &(len, keep) in want.iter().filter(|w| w.0 >= a.pos + 3 && w.0 <= z.pos).take(CUTS) { add_save(v, max_saves(), len, keep); }
+        self.cuts = v.iter().filter(|x| x.len > a.pos).map(|x| (x.len - 1 - a.pos, x.at)).collect();
+        if self.cuts.is_empty() { return Ok(()); }
+        let ck = self.slots[a.slot].ck.ptr;
+        let (r, d): (Vec<i32>, Vec<u64>) = self.cuts.iter().map(|&(r, at)| (r as i32, ck + (at * CK_BYTES) as u64)).unzip();
+        self.cutr.upload(&r)?; self.cutd.upload(&d)?;
+        Ok(())
+    }
+    pub fn cuts_done(&mut self, slot: usize) -> R<()> {
+        for (r, at) in std::mem::take(&mut self.cuts) {
+            cuda::copy_d2d(self.slots[slot].ck.ptr + (at * CK_BYTES + T_BYTES + S_BYTES) as u64, self.b.hfin.ptr + (r * D * 2) as u64, D * 2, &self.s)?;
+        }
         self.s.sync()?;
-        self.slots[i].saves.push(Save { len, at, keep });
         Ok(())
     }
     /// Take slot `i` back to its save point at `len` tokens (later ones are dropped); the saved last hidden state becomes
@@ -649,7 +683,8 @@ impl Nemo {
         }
         cuda::copy_d2d(b.ck.ptr, a.ck.ptr + (a.saves[k].at * CK_BYTES) as u64, CK_BYTES, &self.s)?;
         self.s.sync()?;
-        self.slots[to].saves.push(Save { len, at: 0, keep: true });
+        let keep = a.saves[k].keep.max(1);
+        self.slots[to].saves.push(Save { len, at: 0, keep });
         self.restore(to, len)
     }
 
@@ -921,7 +956,13 @@ impl Nemo {
             }
             if pf_rec {
                 let (yb, ldab, m_) = (b.yb.ptr, 96i32, m as i32);
-                self.lp("np_rec", (48, ng as u32), 256, &mut args![u, ldu, ab, ldab, tails, cq, ck, cv, al, db, gf, gc, gs, yb])?;
+                let (cutr, cutd, nc, coff) = (self.cutr.ptr, self.cutd.ptr, self.cuts.len() as i32, (T_BYTES + gi * 24 * 8192 * 4) as i32);
+                self.lp("np_rec", (48, ng as u32), 256, &mut args![u, ldu, ab, ldab, tails, cq, ck, cv, al, db, gf, gc, gs, yb, cutr, cutd, nc, coff])?;
+                // the last three input rows before each save point (the pass's own start is at least three rows back)
+                for &(r, at) in &self.cuts {
+                    let ckp = self.slots[self.pass.get().ok_or("save points in a shared pass")?.0].ck.ptr + (at * CK_BYTES + gi * 3 * GDP_C * 2) as u64;
+                    for j in 0..3 { cuda::copy_d2d(ckp + (j * GDP_C * 2) as u64, u + ((r - 2 + j) * GDP_U * 2) as u64, GDP_C * 2, self.cs())?; }
+                }
                 self.lp("np_rec_norm", (((24 * m * 16 + 255) / 256) as u32, 1), 256, &mut args![yb, onw, nn, m_])?;
             } else if env_bool("NEMO_REC9", true) { self.l("nm_gdp_rec9", (24, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])?; }
             else if env_bool("NEMO_REC8", true) { self.l("nm_gdp_rec8", (24, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, gs, snp, nn])?; }
@@ -2107,6 +2148,38 @@ pub fn cli_pfbench(dir: &str, ids_path: &str, chunk: usize, lens: &[usize]) -> R
     Ok(())
 }
 
+/// nemo-cutcheck <model dir> <ids file>: a save point written inside a pass must hold, up to the rounding that depends on
+/// the length of a pass, what a pass that ends there leaves behind, and writing it must not change the pass.
+pub fn cli_cutcheck(dir: &str, ids_path: &str) -> R<()> {
+    let ids = parse_ids(&std::fs::read_to_string(ids_path)?.replace('\n', " "));
+    let mut n = Nemo::load(dir, 1, 32768, 8192)?;
+    let rows = |a: usize, b: usize| -> Vec<Row> { (a..b).map(|i| Row { slot: 0, tok: ids[i], pos: i }).collect() };
+    let ck = |n: &Nemo, len: usize| -> R<Vec<u8>> { let s = &n.slots[0]; let x = s.saves.iter().find(|x| x.len == len).ok_or(format!("no save point at {len}"))?; Ok(s.ck.download_at::<u8>(x.at * CK_BYTES, CK_BYTES)?) };
+    for (start, end) in [(0usize, 5000usize), (3000, 3400)] {
+        let want: Vec<usize> = [3, 64, 100, 257, 333].iter().map(|d| start + d).chain([end - 1000, end - 64, end - 1]).filter(|&x| x > start + 2 && x < end).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let fresh = |n: &mut Nemo| -> R<()> { n.reset_slot(0)?; if start > 0 { n.forward(&rows(0, start))?; } Ok(()) };
+        fresh(&mut n)?; n.forward(&rows(start, end))?; n.save(0, end - start - 1, 0)?; let plain = ck(&n, end)?;
+        fresh(&mut n)?; let r = rows(start, end);
+        n.cuts_for(&r, &want.iter().map(|&w| (w, 0)).collect::<Vec<_>>())?; n.forward(&r)?; n.cuts_done(0)?; n.save(0, end - start - 1, 0)?;
+        let same = ck(&n, end)? == plain;
+        let cut: Vec<Vec<u8>> = want.iter().map(|&w| ck(&n, w)).collect::<R<_>>()?;
+        println!("{start}..{end}: the pass itself {}", if same { "unchanged" } else { "CHANGED" });
+        for (&w, c) in want.iter().zip(&cut) {
+            fresh(&mut n)?; n.forward(&rows(start, w))?; n.save(0, w - start - 1, 0)?; let d = ck(&n, w)?;
+            // relative distance: bf16 parts (tails, hidden) and the fp32 states, by layer
+            let bf = |v: &[u8]| -> Vec<f32> { v.chunks_exact(2).map(|x| bf16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect() };
+            let fp = |v: &[u8]| -> Vec<f32> { v.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect() };
+            let rel = |x: Vec<f32>, y: Vec<f32>| -> f64 { let (mut n, mut q) = (0f64, 0f64); for (a, b) in x.iter().zip(&y) { n += ((a - b) as f64).powi(2); q += (*b as f64).powi(2); } (n / q.max(1e-30)).sqrt() };
+            let (tl, sl, h) = (T_BYTES / 32, S_BYTES / 32, T_BYTES + S_BYTES);
+            let t: Vec<String> = [0, 1, 8, 16, 31].iter().map(|&g| format!("{:.1e}/{:.1e}", rel(bf(&c[g * tl..(g + 1) * tl]), bf(&d[g * tl..(g + 1) * tl])), rel(fp(&c[T_BYTES + g * sl..T_BYTES + (g + 1) * sl]), fp(&d[T_BYTES + g * sl..T_BYTES + (g + 1) * sl])))).collect();
+            // the same hidden row without any save point: what the pass length alone does
+            fresh(&mut n)?; n.forward(&rows(start, end))?; let hp = n.b.hfin.download_at::<u8>((w - start - 1) * D * 2, D * 2)?;
+            println!("  after {w}: input/state distance in layers 0 1 8 16 31: {}  last hidden {:.1e} (pass length alone {:.1e}){}", t.join(" "), rel(bf(&c[h..]), bf(&d[h..])), rel(bf(&hp), bf(&d[h..])), if w - start < TC_MIN { "  (short pass)" } else { "" });
+        }
+    }
+    Ok(())
+}
+
 /// nemo-bench <model dir>: stage timings of the decode step (run with NEMO_PROF=1 for the per-stage split).
 /// nemo-decbench <weights> <ids> <NEMO_DK list> [rows list]: wall time of decode passes on real text with graphs on, settings
 /// alternated pass block by pass block in one process (median per setting), and whether their hidden states are bit-identical
@@ -2117,7 +2190,7 @@ pub fn cli_decbench(dir: &str, ids: &str, dks: &str, rows: &str) -> R<()> {
     let nslot = 4;
     let mut n = Nemo::load(dir, nslot, 8192, 256)?;
     let pre = 512.min(ids.len() / 2);
-    for sl in 0..nslot { for c in 0..pre / 256 { let r: Vec<Row> = (0..256).map(|k| Row { slot: sl, tok: ids[c * 256 + k], pos: c * 256 + k }).collect(); n.forward(&r)?; } n.save(sl, 255, false)?; }
+    for sl in 0..nslot { for c in 0..pre / 256 { let r: Vec<Row> = (0..256).map(|k| Row { slot: sl, tok: ids[c * 256 + k], pos: c * 256 + k }).collect(); n.forward(&r)?; } n.save(sl, 255, 0)?; }
     let base = n.slots[0].len;
     for &rw in &rws {
         let (ns, per) = if rw > 4 { (rw.div_ceil(4), 4) } else { (1, rw) };
@@ -2531,12 +2604,31 @@ pub fn cli_capture(dir: &str, seqs: &str, out: &str) -> R<()> {
 #[cfg(test)]
 mod save_tests {
     use super::*;
-    fn v(x: &[(usize, bool)]) -> Vec<Save> { x.iter().enumerate().map(|(i, &(len, keep))| Save { len, at: i, keep }).collect() }
+    fn v(x: &[(usize, u8)]) -> Vec<Save> { x.iter().enumerate().map(|(i, &(len, keep))| Save { len, at: i, keep }).collect() }
     #[test]
     fn the_save_point_that_is_missed_least_goes() {
-        assert_eq!(spare(&v(&[(8, false), (16, false), (17, false), (32, false)])), 1);
-        assert_eq!(spare(&v(&[(8, false), (16, true), (17, false), (32, false)])), 0, "a kept one stays longer");
-        assert_eq!(spare(&v(&[(5, true)])), 0);
-        assert_eq!(spare(&v(&[(5, false), (6, false)])), 0, "never the last of several");
+        assert_eq!(spare(&v(&[(8, 0), (16, 0), (17, 0), (32, 0)])), 1);
+        assert_eq!(spare(&v(&[(8, 0), (16, 1), (17, 0), (32, 0)])), 0, "a kept one stays longer");
+        assert_eq!(spare(&v(&[(5, 1)])), 0);
+        assert_eq!(spare(&v(&[(5, 0), (6, 0)])), 0, "never the last of several");
+    }
+    /// A long chat with more save points than places: going back `d` tokens never reads much more than `d` again.
+    #[test]
+    fn going_back_costs_what_was_changed() {
+        let (mut s, mut len) = (vec![], 0usize);
+        add_save(&mut s, 16, 3000, 2);
+        for turn in 0..150 {
+            let end = len.max(3000) + 200 + turn * 37 % 1500;
+            for b in [4096, 1024, 256, 64] { if end > b + len.max(3000) { add_save(&mut s, 16, end - b, 0); } }
+            add_save(&mut s, 16, end, 0);
+            len = end;
+        }
+        assert!(s.len() == 16 && s.windows(2).all(|w| w[0].len < w[1].len) && s[0].len == 3000, "{s:?}");
+        let mut at: Vec<usize> = s.iter().map(|x| x.at).collect(); at.sort(); at.dedup();
+        assert_eq!(at.len(), 16, "every save point has a place of its own");
+        for d in [100usize, 300, 1000, 5000, 20_000, 60_000] {
+            let from = s.iter().filter(|x| x.len <= len - d).last().unwrap().len;
+            assert!(len - d - from <= 2 * d + 200, "{d} back: reads {} again; {s:?}", len - d - from);
+        }
     }
 }
