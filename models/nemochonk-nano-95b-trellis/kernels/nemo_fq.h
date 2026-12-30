@@ -101,6 +101,27 @@ template <int C, int CT, class FX> __device__ __forceinline__ void sums(int (&ac
         }
     }
 }
+// The same for one half (16 outputs) of the group; a row of inputs is held only while it is used
+template <int C, int CT, int h, class FX> __device__ __forceinline__ void sums1(int (&acc)[CT][4], const LW<C>& v, int l, FX&& xs) {
+    const int up = (l - 4) & 31; const bool top = l < 4;
+#pragma unroll
+    for (int tl = 0; tl < 2; tl++) {
+        const int u = 4 * h + 2 * tl; const uint32_t c0 = C == P8 ? 0u : coarse<C>(v, u), c1 = C == P8 ? 0u : coarse<C>(v, u + 1), s0 = C == P8 ? 0u : __shfl_sync(~0u, c0, up), s1 = C == P8 ? 0u : __shfl_sync(~0u, c1, up), p0 = top ? s1 : s0, p1 = top ? s0 : s1;
+        uint32_t a[2][4];
+#pragma unroll
+        for (int j = 0; j < 2; j++) { a[j][0] = step<C>(v, u, 2 * j, p0, c0); a[j][1] = step<C>(v, u + 1, 2 * j, p1, c1); a[j][2] = step<C>(v, u, 2 * j + 1, p0, c0); a[j][3] = step<C>(v, u + 1, 2 * j + 1, p1, c1); }
+#pragma unroll
+        for (int c0_ = 0; c0_ < CT; c0_ += 4) {
+            uint4 x[4];
+#pragma unroll
+            for (int c = 0; c < 4; c++) x[c] = xs(c0_ + c, tl);
+#pragma unroll
+            for (int j = 0; j < 2; j++)
+#pragma unroll
+                for (int c = 0; c < 4; c++) mma(acc[c0_ + c], a[j][0], a[j][1], a[j][2], a[j][3], j ? x[c].z : x[c].x, j ? x[c].w : x[c].y);
+        }
+    }
+}
 // One group of weights times CT x 8 rows of inputs. The whole-number sums of a block of columns go into the sums of the row times the scale of the inputs (finish() takes the centre of the weights off).
 // They start at the bits of the float 1.5 * 2^23, so that they are read as floats: |sum| <= 128 * 127 * 255 < 2^22;
 // one half of the warp's rows after the other, so that only half of the whole numbers are alive: with all of them the decode kernels no longer fit on an SM beside gl_ahead, which then never ends.
@@ -304,6 +325,54 @@ template <int C, bool MLP, int CU = C> __device__ __forceinline__ void bulk(cons
     __syncthreads();
     finish<8, MLP>(*reinterpret_cast<float (*)[EXR][NR]>(sm), re, a, a.m[mi], nb - a.m[mi].b0, min(64, M - m0), m0);
 }
+// The same work for more than 64 rows: 128 rows per block (weights are read and taken apart half as often) and 16 warps, a warp takes one half (16 outputs) of a group (with two warps
+// per quarter of an SM, taking weights apart and multiplying wait for each other). Same bits as bulk().
+// bf16 results only, no output rotation, one code. block 544
+template <int C> __device__ __forceinline__ void bulk16(const Args& a, const uint8_t* X, int K, int M) { PDL_LAUNCH; PDL_WAIT;
+    constexpr int WP = lw(C) * 128, GR = 8 * WP, XH = 2 * XT, BST = XH + GR;            // 128 rows
+    __shared__ __align__(8) uint64_t bar[4];             // 0, 1: the stage has arrived; 2, 3: its place is free again
+    const int MB = gridDim.x, NB = gridDim.y, bid = blockIdx.x + blockIdx.y * MB, grp = bid / (8 * NB), fm = grp * 8, gm = min(8, MB - fm), rem = bid - grp * 8 * NB;
+    const int m0 = (fm + rem % gm) * 128, nb = rem / gm, nk = K / NC, tid = threadIdx.x, warp = tid >> 5, l = tid & 31, g = l >> 2, t = l & 3; int mi = 0; while (mi + 1 < a.nm && nb >= a.m[mi + 1].b0) mi++;
+    const uint8_t* w = a.m[0].w + (size_t)nb * nk * GR; const uint8_t* xp = X + ((size_t)(m0 >> 7) * nk * 2 + (m0 >> 6 & 1)) * XT;
+    if (tid == 0) { for (int i = 0; i < 4; i++) asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(sadr(&bar[i])), "r"(i < 2 ? 8 : 16) : "memory"); asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory"); }
+    __syncthreads();
+    auto stage = [&](int q) {                                // threads 0-3 of the loading warp a quarter of the token rows each, 4-7 the weights of two warps each
+        if (l >= 8) return; uint8_t* b = sm + (q & 1) * BST; const uint32_t br = sadr(&bar[q & 1]), i = l & 3, n = l < 4 ? XH / 4 : 2 * WP, of = l < 4 ? i * (XH / 4) : i * 2 * WP, dst = sadr(b + (l < 4 ? 0 : XH) + of);
+        const uint8_t* src = (l < 4 ? xp + (size_t)q * 2 * XT : w + (size_t)q * GR) + of;
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(br), "r"(n) : "memory");
+        asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" :: "r"(dst), "l"(src), "r"(n), "r"(br) : "memory"); };
+    auto wait = [](uint64_t* b, int phase) { asm volatile("{\n .reg .pred p;\n W1: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W1;\n}" :: "r"(sadr(b)), "r"(phase & 1) : "memory"); };
+    if (warp == 16) {
+#pragma unroll 1
+        for (int q = 0; q < nk; q++) { if (q > 1) wait(&bar[2 + (q & 1)], (q - 2) >> 1); stage(q); }
+        __syncthreads(); __syncthreads(); return; }
+    int acc[16][4]; const int gp = warp >> 1, h = warp & 1;
+#pragma unroll
+    for (int i = 0; i < 16; i++) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0;
+#pragma unroll 1
+    for (int q = 0; q < nk; q++) {
+        wait(&bar[q & 1], q >> 1);
+        const uint8_t* b = sm + (q & 1) * BST; const uint8_t* xb = b + t * 32; auto xf = [&](int c, int tl) { return *reinterpret_cast<const uint4*>(xb + (c * 8 + g) * XB + tl * 16); };
+        LW<C> v; fetch<C>(v, b + XH + gp * WP, l);
+        if (h) sums1<C, 16, 1>(acc, v, l, xf); else sums1<C, 16, 0>(acc, v, l, xf);
+        if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bar[2 + (q & 1)])) : "memory");
+    }
+    // as finish(): results as bf16 through shared memory, all rows at once
+    const float* sr = reinterpret_cast<const float*>(a.q) + m0; const Mat& mt = a.m[mi]; const int nr = min(128, M - m0), rb = nb - mt.b0; bf16* ex = reinterpret_cast<bf16*>(sm);
+    float rs[2];
+#pragma unroll
+    for (int i = 0; i < 2; i++) rs[i] = mt.rs[rb * NR + gp * 32 + g + 8 * (2 * h + i)];
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < 16; c++)
+#pragma unroll
+        for (int e = 0; e < 2; e++) { const int m = c * 8 + 2 * t + e; if (m >= nr) continue; const float s = sr[m], ts = a.t[m0 + m];
+#pragma unroll
+            for (int i = 0; i < 2; i++) ex[m * NR + gp * 32 + g + 8 * (2 * h + i)] = __float2bfloat16_rn(fmaf(-((float)mt.ci + mt.cf), ts, __fmul_rn((float)acc[c][2 * i + e], s)) * rs[i]); }
+    __syncthreads();
+    for (int e = tid; e < nr * (NR / 8); e += 512) { const int m = e / (NR / 8), n = rb * NR + e % (NR / 8) * 8; if (n < mt.n) *reinterpret_cast<uint4*>(reinterpret_cast<bf16*>(mt.y) + (size_t)(m0 + m) * mt.ldy + n) = reinterpret_cast<const uint4*>(ex)[e]; }
+}
 // 224 registers: 2 warps of 32 threads per quarter of an SM leave room for one warp of gl_ahead (56 registers) in each. Without it the two wait for each other, 0.1 s per pass
 #define FQ(NAME, C, CT, MLP, CU) extern "C" __global__ void __maxnreg__(224) NAME(const Args a, const uint8_t* X, int K, int M) { gemm<C, CT, MLP, CU>(*reinterpret_cast<SB<CT>*>(sm), a, X, K, M); }
 #define FB(NAME, C, MLP, CU) extern "C" __global__ void __launch_bounds__(288) NAME(const Args a, const uint8_t* X, int K, int M) { bulk<C, MLP, CU>(a, X, K, M); }
+#define FB2(NAME, C) extern "C" __global__ void __launch_bounds__(544) NAME(const Args a, const uint8_t* X, int K, int M) { bulk16<C>(a, X, K, M); }

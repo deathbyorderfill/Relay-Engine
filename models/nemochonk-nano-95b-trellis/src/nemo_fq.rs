@@ -22,7 +22,8 @@ impl Lin { fn blocks(&self) -> usize { self.n.div_ceil(256) } fn group(&self) ->
 #[repr(C)] #[derive(Clone, Copy, Default)] struct Mat { w: u64, y: u64, rs: u64, n: i32, b0: i32, f32_: i32, had: i32, cf: f32, ci: i32, ldy: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Args { m: [Mat; 4], nm: i32, n: i32, used: u64, part: u64, cnt: u64, q: u64, t: u64 }
 struct Scratch { a8: DBuf, q: DBuf, t: DBuf, part: DBuf, cnt: DBuf }
-pub struct Body { _m: Vec<Module>, input: Func, dec: HashMap<usize, Vec<Func>>, bulk: HashMap<usize, Func>, tmp: [Scratch; 2], pub mats: HashMap<u64, Lin>, pub names: HashMap<String, u64>, _w: Vec<DBuf>, pub bytes: usize }
+pub struct Body { _m: Vec<Module>, input: Func, dec: HashMap<usize, Vec<Func>>, bulk: HashMap<usize, Func>, bulk2: HashMap<usize, Func>, wide2: usize, tmp: [Scratch; 2], pub mats: HashMap<u64, Lin>, pub names: HashMap<String, u64>, _w: Vec<DBuf>, pub bytes: usize }
+fn bsm2(c: usize) -> usize { 2 * (128 * 144 + 2 * lane_words(c) * 512) }
 fn bsm(c: usize) -> usize { 2 * (64 * 144 + 2 * lane_words(c) * 512) }
 
 impl Body {
@@ -30,10 +31,11 @@ impl Body {
     pub fn load(dir: &str, names: &[String], mmax: usize, s: &Stream) -> R<Body> {
         let (m, m2) = (Module::load(cuda::cubin("nemo_fq"))?, Module::load(cuda::cubin("nemo_fq2"))?);
         let input = m.func("nb_in")?; let pack = m.func("nb_pack")?;
-        let (mut dec, mut bulk) = (HashMap::new(), HashMap::new());
+        let (mut dec, mut bulk, mut bulk2) = (HashMap::new(), HashMap::new(), HashMap::new());
         for c in CODES { let md = if c < 4 { &m } else { &m2 };
             let mut v = vec![]; for ct in CTS { let f = md.func(&format!("nb_{c}_c{ct}"))?; f.set_max_dyn_smem((8 * 3264 + 16400) as i32)?; v.push(f); } dec.insert(c, v);
-            let f = md.func(&format!("nb_b{c}"))?; f.set_max_dyn_smem(bsm(c) as i32)?; bulk.insert(c, f); }
+            let f = md.func(&format!("nb_b{c}"))?; f.set_max_dyn_smem(bsm(c) as i32)?; bulk.insert(c, f);
+            let f = md.func(&format!("nb_w{c}"))?; f.set_max_dyn_smem(bsm2(c) as i32)?; bulk2.insert(c, f); }
         let mut head = vec![]; let (mut kmax, mut total) = (0, 0);
         for nm in names {
             let mut f = std::fs::File::open(format!("{dir}/{nm}.bq"))?; let mut h = [0u8; 32]; f.read_exact(&mut h)?;
@@ -56,7 +58,7 @@ impl Body {
             s.sync()?; bufs.push(si); bufs.push(rs); mats.insert(l.w, l); nms.insert(nm.clone(), l.w);
         }
         bufs.push(w);
-        Ok(Body { _m: vec![m, m2], input, dec, bulk, tmp: [scratch()?, scratch()?], mats, names: nms, _w: bufs, bytes: total })
+        Ok(Body { _m: vec![m, m2], input, dec, bulk, bulk2, wide2: std::env::var("NEMO_NB_WIDE").ok().and_then(|x| x.parse().ok()).unwrap_or(1), tmp: [scratch()?, scratch()?], mats, names: nms, _w: bufs, bytes: total })
     }
     /// Y_i = X W_i^T for matrices of one input: (key, y, stride of y, bf16 out). `side`: which scratch, one per stream
     pub fn mm(&self, mats: &[(u64, u64, usize, bool)], x: u64, m: usize, wide: bool, side: bool, s: &Stream, pr: Prof) -> R<()> {
@@ -75,7 +77,8 @@ impl Body {
                 g.n = (b0 * (k / 128)) as i32; if b0 > 2048 { return Err("too many outputs in one launch".into()); }
                 let out: usize = l[a..b].iter().map(|q| q.n).sum();
                 pr(&format!("nb {out}x{k} code {code}"), &mut || {
-                if wide { unsafe { self.bulk[&code].launch((m.div_ceil(64) as u32, b0 as u32, 1), (288, 1, 1), bsm(code) as u32, s.s, &mut args![g, t.a8.ptr, k as i32, m as i32])?; } }
+                if wide && self.wide2 != 0 && m > 64 && mats[a..b].iter().all(|q| q.3) { unsafe { self.bulk2[&code].launch((m.div_ceil(128) as u32, b0 as u32, 1), (544, 1, 1), bsm2(code) as u32, s.s, &mut args![g, t.a8.ptr, k as i32, m as i32])?; } }
+                else if wide { unsafe { self.bulk[&code].launch((m.div_ceil(64) as u32, b0 as u32, 1), (288, 1, 1), bsm(code) as u32, s.s, &mut args![g, t.a8.ptr, k as i32, m as i32])?; } }
                 else { let mm = (m - m0).min(ROWS); let c = CTS.iter().position(|c| c * 8 >= mm).unwrap();
                     unsafe { self.dec[&code][c].launch(((g.n as usize).min(RUNS) as u32, 1, 1), (256, 1, 1), (CTS[c] * 3264 + 16400) as u32, s.s, &mut args![g, t.a8.ptr + (m0 * k) as u64, k as i32, mm as i32])?; } } Ok(()) })?;
             }

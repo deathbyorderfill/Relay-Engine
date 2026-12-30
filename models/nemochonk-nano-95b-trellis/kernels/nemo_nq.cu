@@ -456,10 +456,12 @@ static_assert(sizeof(E2T<4>) <= 62 * 1024 && sizeof(E2T<2>) <= 44 * 1024 && size
 constexpr int LMAX = 4096 + 11 * 32, SEG = 32;             // 136 + windows; runs are padded to 16, the end to 32
 __device__ __forceinline__ void st_cs_u8(uint8_t* p, uint8_t v) { asm volatile("st.global.cs.u8 [%0], %1;" :: "l"(p), "r"((uint32_t)v) : "memory"); }
 struct NL { uint16_t k[LMAX]; float s2f[4096]; float cx[256]; };
-extern "C" __global__ void __launch_bounds__(256) nq_list(const NqTab* __restrict__ tab, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs, const bf16* __restrict__ A, const uint16_t* __restrict__ Mk, uint16_t* __restrict__ Lst, int* __restrict__ Lw, uint8_t* __restrict__ Xp, float* __restrict__ Sc) { PDL_ENTRY
+template <bool PAIRS> __device__ __forceinline__ void list_t(const NqTab* __restrict__ tab, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs, const bf16* __restrict__ A, const uint16_t* __restrict__ Mk, uint16_t* __restrict__ Lst, int* __restrict__ Lw, uint8_t* __restrict__ Xp, float* __restrict__ Sc) {
     NL& sm = *reinterpret_cast<NL*>(nq_sm);
     const int j = blockIdx.x; if (j >= *nexp) return;
+    const int lb = PAIRS ? ((threadIdx.x >> 2 & 3) * 2 + (threadIdx.x >> 4 & 1)) * 4 + (threadIdx.x & 3) : threadIdx.x & 31;                 // place of this lane's neuron in a row
     const int e = ent[3 * j], st = ent[3 * j + 1], cnt = ent[3 * j + 2], tid = threadIdx.x, wp = tid >> 5, l = tid & 31;       // 256 threads
+    if (cnt == 0) return;
     const uint8_t* rec = tab[e].rec; const uint32_t* off = reinterpret_cast<const uint32_t*>(rec) + 256; const __half* s2 = reinterpret_cast<const __half*>(rec + REC_S2);
     const int code = off[tid] >> 24; const uint32_t f = code ? Mk[(size_t)j * 256 + tid] : 0;                    // thread: a group of 16 neurons
     const float2 cu = cu_of(code);
@@ -500,7 +502,7 @@ extern "C" __global__ void __launch_bounds__(256) nq_list(const NqTab* __restric
     const int R = (cnt + 7) & ~7; const size_t b0 = (size_t)(st + 8 * j); uint8_t* X = Xp + b0 * LMAX;
     for (int m = wp; m < R; m += 8) {                                                                          // a warp per token
         if (m >= cnt) {
-            for (int w = 0; w < nwin; w++) st_cs_u8(X + (size_t)w * R * 32 + m * 32 + l, 0);
+            for (int w = 0; w < nwin; w++) st_cs_u8(X + (size_t)w * R * 32 + m * 32 + lb, 0);
             if (l < 8) Sc[(b0 + m) * 8 + l] = 0.f;
             continue;
         }
@@ -534,14 +536,14 @@ extern "C" __global__ void __launch_bounds__(256) nq_list(const NqTab* __restric
 #pragma unroll
                 for (int w = 0; w < SEG; w++) {
                     const int n = sm.k[(w0 + w) * 32 + l], q = min(255, __float2int_rn(v[w] * inv));
-                    st_cs_u8(X + (size_t)(w0 + w) * R * 32 + m * 32 + l, (uint8_t)q);
+                    st_cs_u8(X + (size_t)(w0 + w) * R * 32 + m * 32 + lb, (uint8_t)q);
                     if (n != 0xFFFF) cseg = fmaf((float)q, sm.cx[n >> 4], cseg);
                 }
             } else {
 #pragma unroll
                 for (int w = 0; w < SEG; w++) if (w < nw) {
                     const int n = sm.k[(w0 + w) * 32 + l], q = min(255, __float2int_rn(v[w] * inv));
-                    st_cs_u8(X + (size_t)(w0 + w) * R * 32 + m * 32 + l, (uint8_t)q);
+                    st_cs_u8(X + (size_t)(w0 + w) * R * 32 + m * 32 + lb, (uint8_t)q);
                     if (n != 0xFFFF) cseg = fmaf((float)q, sm.cx[n >> 4], cseg);
                 }
             }
@@ -553,6 +555,8 @@ extern "C" __global__ void __launch_bounds__(256) nq_list(const NqTab* __restric
         if (l == 0) Sc[(b0 + m) * 8 + 7] = ctr;
     }
 }
+extern "C" __global__ void __launch_bounds__(256) nq_list(const NqTab* __restrict__ tab, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs, const bf16* __restrict__ A, const uint16_t* __restrict__ Mk, uint16_t* __restrict__ Lst, int* __restrict__ Lw, uint8_t* __restrict__ Xp, float* __restrict__ Sc) { PDL_ENTRY list_t<false>(tab, ent, nexp, prs, A, Mk, Lst, Lw, Xp, Sc); }
+extern "C" __global__ void __launch_bounds__(256) nq_list2(const NqTab* __restrict__ tab, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs, const bf16* __restrict__ A, const uint16_t* __restrict__ Mk, uint16_t* __restrict__ Lst, int* __restrict__ Lw, uint8_t* __restrict__ Xp, float* __restrict__ Sc) { PDL_ENTRY list_t<true>(tab, ent, nexp, prs, A, Mk, Lst, Lw, Xp, Sc); }
 __device__ __forceinline__ void mma_u8(int* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
@@ -652,3 +656,288 @@ extern "C" __global__ void __launch_bounds__(256, 1) nq_e2p(const NqTab* __restr
     }
 }
 static_assert(sizeof(E2P) <= 98 * 1024 && sizeof(NL) <= 27 * 1024 && (LMAX / 32 + SEG - 1) / SEG <= 7, "NQ_KERNELS in nemo.rs");
+
+// ================================================================ prompts: tiles of up to 128 tokens, 16 warps per block, sums in registers; a weight is decoded once for all tokens of its tile.
+// Stage 1 hands its neurons to stage 2 as whole numbers: no list, no pass over the activations in between.
+// np_tiles with T2.  grid 1, block 1024
+constexpr int T2 = 128;
+extern "C" __global__ void nq_tiles(const int* __restrict__ ids, int P, int* __restrict__ est, int* __restrict__ tl, int* __restrict__ nt) { PDL_ENTRY
+    __shared__ int cnt[512];
+    const int tid = threadIdx.x;
+    if (tid < 512) cnt[tid] = 0;
+    __syncthreads();
+    for (int p = tid; p < P; p += 1024) atomicAdd(&cnt[ids[p]], 1);
+    __syncthreads();
+    if (tid == 0) {
+        int s = 0, j = 0;
+        for (int e = 0; e < 512; e++) {
+            est[e] = s;
+            const int c = cnt[e];
+            for (int o = 0; o < c; o += T2, j++) {
+                const int n = min(T2, c - o);
+                tl[3 * j] = e; tl[3 * j + 1] = s + o; tl[3 * j + 2] = n;
+            }
+            s += c;
+        }
+        est[512] = s; nt[0] = j;
+    }
+}
+constexpr int X2_ROW = 144;                                // rows 4 words apart from a multiple of 32: 8 rows x 4 pieces of 16 bytes touch each bank four times
+constexpr int DW = 144;                                    // words between the parts of two warps (16 off a multiple of 32)
+__device__ __forceinline__ float i2f(int v) { return __int_as_float(0x4B400000 + v) - 12582912.f; }                       // exact below 2^22
+// X [start + 16 tile][4096] of a tile: [window of 32 neurons][R = count rounded up to 16][32] u8, words 0 4 1 5 2 6 3 7, value x scale of the neuron in W2 / Sc.  Sc [tile][16 runs of 256 neurons][128 tokens][2]: scale, sum of centres.
+__device__ __forceinline__ float bf_round(float v) { const uint32_t u = __float_as_uint(v); return __uint_as_float((u + 0x7FFFu + (u >> 16 & 1u)) & 0xFFFF0000u); }
+// 32 values per lane (token 8 (i >> 1) + 2 t + (i & 1)), eight lanes g with the same tokens: afterwards every lane holds 4 finished ones, from place at() on
+template <class T, class F> __device__ __forceinline__ void fold8(T* v, int l, F f) {
+#pragma unroll
+    for (int o = 16, h = 16; o >= 4; o >>= 1, h >>= 1)
+#pragma unroll
+        for (int i = 0; i < h; i++) { const bool up = l & o; const T r = __shfl_xor_sync(~0u, up ? v[i] : v[i + h], o); v[i] = f(up ? v[i + h] : v[i], r); }
+}
+constexpr int MXS = 132;                               // floats: rows of 16-byte words, warps on other banks
+struct E1X { uint8_t w[16][2][8 * 192]; uint8_t x[2][T2 * X2_ROW]; float xs[T2][8]; float mx[16][MXS]; float sc[T2]; __half s2[16][4][16]; };
+extern "C" __global__ void __launch_bounds__(512, 1) nq_p1(const NqTab* __restrict__ tab, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs, const int8_t* __restrict__ Xq, const float* __restrict__ Xs, uint8_t* __restrict__ X, float* __restrict__ Sc, uint16_t* __restrict__ Mk) { PDL_ENTRY
+    E1X& sm = *reinterpret_cast<E1X*>(nq_sm);
+    if ((int)blockIdx.y >= *nexp) return;
+    const int e = ent[3 * blockIdx.y], st = ent[3 * blockIdx.y + 1], cnt = ent[3 * blockIdx.y + 2], tid = threadIdx.x, wp = tid >> 5, l = tid & 31, g = l >> 2, t = l & 3;
+    const uint8_t* rec = tab[e].rec; const uint32_t* off = reinterpret_cast<const uint32_t*>(rec); const __half* s1 = reinterpret_cast<const __half*>(rec + REC_S1); const __half* s2 = reinterpret_cast<const __half*>(rec + REC_S2);
+    const int n0 = blockIdx.x * 16 + wp, no = (cnt + 7) >> 3, R = (cnt + 15) & ~15;
+    uint32_t of[4], code2 = 0; __half sg[4][2];
+#pragma unroll
+    for (int j = 0; j < 4; j++) { const int n = n0 + 64 * j; of[j] = off[n]; code2 |= off[256 + n] >> 24 << (8 * j); sg[j][0] = s1[n * 16 + g]; sg[j][1] = s1[n * 16 + g + 8]; }
+    if (l < 8) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) reinterpret_cast<uint32_t*>(sm.s2[wp][j])[l] = reinterpret_cast<const uint32_t*>(s2 + (n0 + 64 * j) * 16)[l];
+    }
+    const uint8_t* xg[2];
+#pragma unroll
+    for (int i = 0; i < 2; i++) { const int m = (tid >> 3) + 64 * i; xg[i] = m < cnt ? reinterpret_cast<const uint8_t*>(Xq) + (size_t)(prs[st + m] / 10) * 768 + (tid & 7) * 16 : nullptr; }
+    {   const int m = tid >> 2, c = tid & 3;
+        if (m < cnt) { const size_t row = prs[st + m] / 10; const float a = Xs[row * 8 + c], b = Xs[row * 8 + c + 4]; sm.xs[m][c] = a; sm.xs[m][c + 4] = b; } else { sm.xs[m][c] = 0.f; sm.xs[m][c + 4] = 0.f; }
+    }
+    uint8_t* const Y = X + (size_t)(st + 16 * blockIdx.y) * 4096;
+    auto load = [&](int q) {
+        if (q < 24) {
+            const int jq = q / 6, c = q % 6; const uint32_t o = jq == 0 ? of[0] : jq == 1 ? of[1] : jq == 2 ? of[2] : of[3]; const int by = (o >> 24) ? bytes_of(o >> 24) : 0;            // 8 sequences
+            const uint8_t* s = rec + ((size_t)(o & 0xFFFFFFu) << 4) + c * 8 * by; uint8_t* d = sm.w[wp][q & 1];
+            for (int i = l; i < by >> 1; i += 32) cp16nq(d + 16 * i, s + 16 * i);
+#pragma unroll
+            for (int i = 0; i < 2; i++) if (xg[i]) cp16nq(sm.x[q & 1] + ((tid >> 3) + 64 * i) * X2_ROW + (tid & 7) * 16, xg[i] + c * 128);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    load(0);
+    float fa[16][4];
+#pragma unroll 1
+    for (int q = 0; q < 24; q++) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        load(q + 1);
+        const int j = q / 6, c6 = q % 6, code = (j == 0 ? of[0] : j == 1 ? of[1] : j == 2 ? of[2] : of[3]) >> 24; const uint8_t* b = sm.w[wp][q & 1];
+        if (c6 == 0)
+#pragma unroll
+            for (int c = 0; c < 16; c++) fa[c][0] = fa[c][1] = fa[c][2] = fa[c][3] = 0.f;
+        if (code) {
+            uint32_t a[4][4];
+            with_code(code, [&](auto ic) {
+                constexpr int C = decltype(ic)::value, BY = bytes_of(C);
+#pragma unroll
+                for (int s = 0; s < 2; s++) {
+                    const uint32_t* w = reinterpret_cast<const uint32_t*>(b + (4 * s + t) * BY);
+#pragma unroll
+                    for (int k = 0; k < 2; k++) { const uint2 lo = eight<C>(w, 2 * g + k), hi = eight<C>(w, 2 * (g + 8) + k); a[2 * s + k][0] = lo.x; a[2 * s + k][1] = hi.x; a[2 * s + k][2] = lo.y; a[2 * s + k][3] = hi.y; }
+                }
+            });
+            const uint8_t* x = sm.x[q & 1] + g * X2_ROW + t * 16; const float* xs = sm.xs[2 * t] + c6;
+#pragma unroll
+            for (int c = 0; c < 16; c += 2) if (c < no) {
+                int ia[2][4]; uint4 v[2][2];
+#pragma unroll
+                for (int d = 0; d < 2; d++) { ia[d][0] = ia[d][1] = ia[d][2] = ia[d][3] = 0; v[d][0] = *reinterpret_cast<const uint4*>(x + (c + d) * 8 * X2_ROW); v[d][1] = *reinterpret_cast<const uint4*>(x + (c + d) * 8 * X2_ROW + 64); }
+#pragma unroll
+                for (int s = 0; s < 2; s++) {
+#pragma unroll
+                    for (int d = 0; d < 2; d++) mma_i8(ia[d], a[2 * s][0], a[2 * s][1], a[2 * s][2], a[2 * s][3], v[d][s].x, v[d][s].y);
+#pragma unroll
+                    for (int d = 0; d < 2; d++) mma_i8(ia[d], a[2 * s + 1][0], a[2 * s + 1][1], a[2 * s + 1][2], a[2 * s + 1][3], v[d][s].z, v[d][s].w);
+                }
+#pragma unroll
+                for (int d = 0; d < 2; d++) { const float p = xs[(c + d) * 64], r = xs[(c + d) * 64 + 8]; float* f = fa[c + d]; f[0] = fmaf(i2f(ia[d][0]), p, f[0]); f[1] = fmaf(i2f(ia[d][1]), r, f[1]); f[2] = fmaf(i2f(ia[d][2]), p, f[2]); f[3] = fmaf(i2f(ia[d][3]), r, f[3]); }
+            }
+        }
+        if (c6 < 5) continue;
+        const int grp = n0 + 64 * j, seg = blockIdx.x + 4 * j; const float2 cu = cu_of(code), cv = cu_of(code2 >> (8 * j) & 255u);
+        const __half h0 = j == 0 ? sg[0][0] : j == 1 ? sg[1][0] : j == 2 ? sg[2][0] : sg[3][0], h1 = j == 0 ? sg[0][1] : j == 1 ? sg[1][1] : j == 2 ? sg[2][1] : sg[3][1];
+        const float sa = code ? __half2float(h0) * (cu.y * (1.f / 256.f)) : 0.f, sb = code ? __half2float(h1) * (cu.y * (1.f / 256.f)) : 0.f;
+        const float ta = __half2float(sm.s2[wp][j][g]) * (cv.y * (1.f / 256.f)), tb = __half2float(sm.s2[wp][j][g + 8]) * (cv.y * (1.f / 256.f));
+        uint32_t mk = 0; float mx[32];
+#pragma unroll
+        for (int c = 0; c < 16; c++) {
+            if (c < no)
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const int m = c * 8 + 2 * t + (i & 1);
+                    const float h = (fa[c][i] - cu.x * sm.xs[m][6]) * (i < 2 ? sa : sb), y = fmaxf(0.f, 16.f * tanhf(h * 0.0625f));
+                    fa[c][i] = m < cnt ? bf_round(y * y) * (i < 2 ? ta : tb) : 0.f;
+                    if (fa[c][i] > 0.f) mk |= 1u << (g + (i < 2 ? 0 : 8));
+                }
+            mx[2 * c] = fmaxf(fa[c][0], fa[c][2]); mx[2 * c + 1] = fmaxf(fa[c][1], fa[c][3]);
+        }
+        // the largest value of every token over the 256 neurons of the block
+        fold8(mx, l, [](float a, float b) { return fmaxf(a, b); });
+#pragma unroll
+        for (int i = 0; i < 4; i++) { const int o = (l & 28) + i; sm.mx[wp][(o >> 1) * 8 + 2 * t + (o & 1)] = mx[i]; }
+        mk = __reduce_or_sync(~0u, mk); if (l == 0) Mk[(size_t)blockIdx.y * 256 + grp] = (uint16_t)mk;
+        __syncthreads();
+        {   const int m = tid >> 2; float v = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) v = fmaxf(v, sm.mx[(tid & 3) * 4 + i][m]);
+            v = fmaxf(v, __shfl_xor_sync(~0u, v, 1)); v = fmaxf(v, __shfl_xor_sync(~0u, v, 2));
+            if ((tid & 3) == 0) sm.sc[m] = fmaxf(v, 1e-20f) * (1.f / 255.f);
+        }
+        __syncthreads();
+        // whole numbers; 16 tokens at a time go out in rows of 16 bytes
+        int su[32]; uint8_t* out = reinterpret_cast<uint8_t*>(sm.mx[wp]);
+#pragma unroll
+        for (int c2 = 0; c2 < 16; c2 += 2) {
+            if (c2 >= no) { su[2 * c2] = su[2 * c2 + 1] = su[2 * c2 + 2] = su[2 * c2 + 3] = 0; continue; }
+#pragma unroll
+            for (int d = 0; d < 2; d++)
+#pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const int m = (c2 + d) * 8 + 2 * t + i; const float inv = 1.f / sm.sc[m];
+                    const int a = __float_as_int(fa[c2 + d][i] * inv + 12582912.f) & 0x3FFFFF, b = __float_as_int(fa[c2 + d][2 + i] * inv + 12582912.f) & 0x3FFFFF, a8 = min(a, 255), b8 = min(b, 255);
+                    out[(m & 15) * 16 + g] = (uint8_t)a8; out[(m & 15) * 16 + g + 8] = (uint8_t)b8; su[2 * (c2 + d) + i] = a8 + b8;
+                }
+            __syncwarp();
+            // word i of the row of token m: every other word of the window's row
+#pragma unroll
+            for (int i = 0; i < 2; i++) *reinterpret_cast<uint32_t*>(Y + ((size_t)(grp >> 1) * R + c2 * 8 + (l >> 2) + 8 * i) * 32 + 8 * t + 4 * (grp & 1)) = reinterpret_cast<const uint32_t*>(out)[l + 32 * i];
+            __syncwarp();
+        }
+        fold8(su, l, [](int a, int b) { return a + b; });
+#pragma unroll
+        for (int i = 0; i < 4; i++) { const int o = (l & 28) + i; sm.mx[wp][(o >> 1) * 8 + 2 * t + (o & 1)] = i2f(su[i]) * cv.x; }
+        __syncthreads();
+        {   const int m = tid >> 2; float v = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) v += sm.mx[(tid & 3) * 4 + i][m];
+            v += __shfl_xor_sync(~0u, v, 1); v += __shfl_xor_sync(~0u, v, 2);
+            if ((tid & 3) == 0) { const float s = sm.sc[m]; *reinterpret_cast<float2*>(Sc + (((size_t)blockIdx.y * 16 + seg) * T2 + m) * 2) = make_float2(s, v * s); }
+        }
+        __syncthreads();
+    }
+}
+// stage 2.  grid (6, tiles), block 512, 128 outputs, up to 128 tokens: warp w takes 16 outputs (w & 7) and 64 tokens (w >> 3). Windows of 32 neurons go by in pairs, those without a
+// neuron that is on are left out. A pair is decoded into shared memory in the shape the products take, then multiplied; two more pairs are on their way.
+constexpr int S3 = 6;
+struct E2X { uint8_t w[S3][8 * 784]; uint8_t x[S3][T2][32]; uint32_t d[4][8 * DW]; uint32_t off[256]; uint16_t mk[256]; uint8_t win[128]; int pc[4]; float2 f[16][T2]; };
+extern "C" __global__ void __launch_bounds__(512, 1) nq_p2(const NqTab* __restrict__ tab, const int* __restrict__ ent, const int* __restrict__ nexp, const int* __restrict__ prs, const uint8_t* __restrict__ Xp, const float* __restrict__ Sc, const uint16_t* __restrict__ Mk, float* __restrict__ O) { PDL_ENTRY
+    E2X& sm = *reinterpret_cast<E2X*>(nq_sm);
+    const int j = blockIdx.y; if (j >= *nexp) return;
+    const int e = ent[3 * j], st = ent[3 * j + 1], cnt = ent[3 * j + 2], tid = threadIdx.x, wp = tid >> 5, l = tid & 31, g = l >> 2, t = l & 3, no = (cnt + 7) >> 3, R = (cnt + 15) & ~15, r = blockIdx.x >> 1, hb = blockIdx.x & 1, og = wp & 7, th = wp >> 3, mine = min(8, no - 8 * th);
+    const uint8_t* rec = tab[e].rec; const uint32_t* off = reinterpret_cast<const uint32_t*>(rec) + 256; const uint8_t* X = Xp + (size_t)(st + 16 * j) * 4096;
+    // scales of all runs, 4 lanes of 16 bytes per 8 tokens
+#pragma unroll
+    for (int i = 0; i < 2; i++) if (((tid & 63) * 2 % T2) < R) cp16nq(&sm.f[(tid >> 6) + 8 * i][(tid & 63) * 2], Sc + (((size_t)j * 16 + (tid >> 6) + 8 * i) * T2 + (tid & 63) * 2) * 2);
+    if (tid < 256) { const uint32_t o = off[tid]; const uint16_t k = Mk[(size_t)j * 256 + tid]; const bool on = k && (o >> 24); sm.off[tid] = on ? o : 0u; sm.mk[tid] = on ? k : 0; }
+    __syncthreads();
+    if (tid < 128) {
+        const bool on = (sm.mk[2 * tid] | sm.mk[2 * tid + 1]) != 0; const uint32_t b = __ballot_sync(~0u, on);
+        if (l == 0) sm.pc[wp] = __popc(b);
+        __syncthreads();
+        int at = __popc(b & ((1u << l) - 1u));
+#pragma unroll
+        for (int i = 0; i < 3; i++) if (i < wp) at += sm.pc[i];
+        if (on) sm.win[at] = (uint8_t)tid;
+    } else __syncthreads();
+    __syncthreads();
+    const int nw = sm.pc[0] + sm.pc[1] + sm.pc[2] + sm.pc[3];
+    auto loadw = [&](int w0) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int w = w0 + i;
+            if (w >= nw) continue;
+            const int s = w % S3, wn = sm.win[w], q = wn * 2 + (l >> 4); const uint32_t of = sm.off[q];
+            if (of && (sm.mk[q] >> (l & 15) & 1)) {
+                const int by = bytes_of(of >> 24); const uint8_t* p = rec + ((size_t)(of & 0xFFFFFFu) << 4) + ((l & 15) * 3 + r) * by; uint8_t* d = sm.w[s] + (l >> 2) * 784 + (l & 3) * 192;
+                if ((wp >> 1) * 16 < by && (wp & 1) == i) cp16nq(d + (wp >> 1) * 16, p + (wp >> 1) * 16);
+                if ((wp >> 1) * 16 + 128 < by && (wp & 1) == i) cp16nq(d + (wp >> 1) * 16 + 128, p + (wp >> 1) * 16 + 128);
+            }
+        }
+    };
+    auto loadx = [&](int w0) {
+        const int w = w0 + (tid >> 8), m = tid & 127, k = tid >> 7 & 1;
+        if (w < nw && m < R) cp16nq(sm.x[w % S3][m] + 16 * k, X + ((size_t)sm.win[w] * R + m) * 32 + 16 * k);
+    };
+    auto commit = [&]() { asm volatile("cp.async.commit_group;" ::: "memory"); };
+    // warp: window (bit 0), half k of its neurons (bit 1), outputs (bit 2), neurons 0 1 or 2 3 of a word (bit 3)
+    auto decode = [&](int w0) {
+        const int w = w0 + (wp & 1);
+        if (w >= nw) return;
+        const int s = w % S3, k = wp >> 1 & 1, h = g + 8 * (wp >> 2 & 1), i0 = wp >> 3 << 1; const uint8_t* b = sm.w[s] + (4 * k + t) * 784 + i0 * 192;
+        uint32_t lo[2] = {0, 0}, hi[2] = {0, 0};
+        with_code(sm.off[sm.win[w] * 2 + k] >> 24, [&](auto ic) {
+            constexpr int C = decltype(ic)::value;
+#pragma unroll
+            for (int i = 0; i < 2; i++) { const uint2 u = eight<C>(reinterpret_cast<const uint32_t*>(b + i * 192), h + 16 * hb); lo[i] = u.x; hi[i] = u.y; }
+        });
+        uint16_t* d = reinterpret_cast<uint16_t*>(sm.d[w & 3] + (h >> 1) * DW + 4 * t + (h & 1) + 2 * k) + (i0 >> 1);
+        const uint32_t u[4] = {__byte_perm(lo[0], lo[1], 0x5140), __byte_perm(lo[0], lo[1], 0x7362), __byte_perm(hi[0], hi[1], 0x5140), __byte_perm(hi[0], hi[1], 0x7362)};
+#pragma unroll
+        for (int i = 0; i < 4; i++) { d[64 * i] = (uint16_t)u[i]; d[64 * i + 32] = (uint16_t)(u[i] >> 16); }
+    };
+    // a pair is decoded while the one before it is multiplied: one meeting of the threads per pair
+    loadw(0); commit(); loadw(2); loadx(0); commit();
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+    __syncthreads();
+    loadw(4); loadx(2); commit();
+    decode(0);
+    int c[8][4]; float o[8][4];
+#pragma unroll
+    for (int i = 0; i < 32; i++) { c[i >> 2][i & 3] = 0; o[i >> 2][i & 3] = 0.f; }
+    // the sums of a run of 256 neurons, times its scale; put off until the next pair is decoded, so that nobody waits for the products
+    int due = -1;
+    auto flush = [&](int seg) {
+        const float2* f = &sm.f[seg][th * 64 + 2 * t];
+#pragma unroll
+        for (int n = 0; n < 8; n++) if (n < mine) {
+            const float4 v = *reinterpret_cast<const float4*>(f + n * 8);
+#pragma unroll
+            for (int i = 0; i < 4; i++) { o[n][i] += (float)c[n][i] * ((i & 1) ? v.z : v.x) - ((i & 1) ? v.w : v.y); c[n][i] = 0; }
+        }
+    };
+#pragma unroll 1
+    for (int w0 = 0; w0 < nw; w0 += 2) {
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();
+        loadw(w0 + 6); loadx(w0 + 4); commit();
+        if (due >= 0) { flush(due); due = -1; }
+#pragma unroll
+        for (int i = 0; i < 2; i++) if (w0 + i < nw) {
+            const int w = w0 + i, seg = sm.win[w] >> 3;
+            const uint4 a = *reinterpret_cast<const uint4*>(sm.d[w & 3] + og * DW + 4 * l); const uint8_t* x = sm.x[w % S3][th * 64 + g] + 8 * t;
+#pragma unroll
+            for (int n = 0; n < 8; n += 4) if (n < mine) {
+                uint2 v[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) v[i] = *reinterpret_cast<const uint2*>(x + (n + i) * 256);
+#pragma unroll
+                for (int i = 0; i < 4; i++) mma_u8(c[n + i], a.x, a.y, a.z, a.w, v[i].x, v[i].y);
+            }
+            if (w + 1 == nw || (sm.win[w + 1] >> 3) != seg) { if (i == 0 && w + 1 < nw) flush(seg); else due = seg; }
+        }
+        decode(w0 + 2);
+    }
+    if (due >= 0) flush(due);
+    asm volatile("cp.async.wait_all;" ::: "memory");
+#pragma unroll
+    for (int n = 0; n < 8; n++) if (n < mine)
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int m = th * 64 + n * 8 + 2 * t + i; if (m >= cnt) continue;
+            float* y = O + (size_t)prs[st + m] * 768 + blockIdx.x * 128 + og * 16 + g;
+            y[0] = o[n][i]; y[8] = o[n][2 + i];
+        }
+}
+static_assert(sizeof(E1X) <= 99 * 1024 && sizeof(E2X) <= 97 * 1024, "NQ_KERNELS in nemo.rs");

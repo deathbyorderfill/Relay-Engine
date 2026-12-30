@@ -214,5 +214,5 @@ extern "C" __global__ void nb_pack(const uint32_t* W, int C, int N, int K, int r
 
 // signed bytes -> bytes around 128, in place. grid n / 4096 x 256
 #define G(C, CT) FQ(nb_##C##_c##CT, C, CT, false, C)
-#define GS(C) G(C, 1) G(C, 2) G(C, 4) G(C, 6) G(C, 8) FB(nb_b##C, C, false, C)
+#define GS(C) G(C, 1) G(C, 2) G(C, 4) G(C, 6) G(C, 8) FB(nb_b##C, C, false, C) FB2(nb_w##C, C)
 GS(1) GS(2) GS(3)
