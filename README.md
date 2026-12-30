@@ -60,9 +60,10 @@ The same model as a separate, smaller build: about 43 GiB of weights in memory i
 | **Code, 1 stream** | 97.4 / 105.0 tok/s | **116.2 / 124.8 tok/s** |
 | **Math, 1 stream** | 116.6 / 120.8 tok/s | **140.0 / 151.3 tok/s** |
 | **4 mixed streams, aggregate** | 158.3 / 161.8 tok/s | **185.5 / 209.8 tok/s** |
+| **Prefill, served (0.8K / 6.4K / 28K prompt)** | 3,242 / 4,447 / 4,151 tok/s | **3,646 / 5,297 / 4,906 tok/s** |
 | **GSM8K, all 1,319 questions** | 1,281 | **1,280** |
 
-Measured with one script on Preview weights (NVFP4 on 2026-12-27, trellis on 2026-12-29); the NVFP4 table above used other prompts.
+Measured with one script on Preview weights (NVFP4 on 2026-12-27, trellis on 2026-12-29, its prefill on 2026-12-30); the NVFP4 table above used other prompts.
 
 ### NemoChonk Flash 422B-A24B ([`models/nemochonk-flash-422b/`](models/nemochonk-flash-422b/README.md))
 

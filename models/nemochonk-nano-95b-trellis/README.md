@@ -15,7 +15,7 @@ separate models in the engine: this folder has its own forward pass and its own 
 | Edit, 1 request | 118.2 / 122.2 | **136.1 / 153.3** |
 | 4 mixed requests | 158.3 / 161.8 | **185.5 / 209.8** |
 | 4 prose requests | 166.0 / 171.8 | **195.1 / 222.3** |
-| Prompt of 0.8K / 6.4K / 28K tokens | 3,242 / 4,447 / 4,151 | **3,615 / 4,539 / 4,258** |
+| Prompt of 0.8K / 6.4K / 28K tokens | 3,242 / 4,447 / 4,151 | **3,646 / 5,297 / 4,906** |
 | Weights in memory | about 56 GiB | **about 43 GiB** |
 
 | Quality, `T=0`, low effort | NVFP4 | Trellis |
@@ -23,20 +23,21 @@ separate models in the engine: this folder has its own forward pass and its own 
 | GSM8K, all 1,319 questions | 1,281 (97.1%) | 1,280 (97.0%) |
 | MMLU-Pro, 350 questions | 294 (84.0%) | 293 (83.7%) |
 
-Speed: NVFP4 measured on 2026-12-27, trellis on 2026-12-29, same scripts; a few percent of difference from run to run is normal. Coding tasks and tool calls
+Speed: NVFP4 measured on 2026-12-27, trellis on 2026-12-29 (its prompt row on 2026-12-30, median of 4 runs), same scripts; a few percent of difference
+from run to run is normal. Coding tasks and tool calls
 have not been compared yet.
 
 ## Compared with spark.cu
 
 [spark.cu](https://github.com/andginja/spark.cu) is another engine that runs this model on one DGX Spark. Its column holds the numbers it publishes for v12.0
-(`v12-crown`); ours were measured on 2026-12-29 with its test script on our Spark.
+(`v12-crown`); ours were measured with its test script on our Spark on 2026-12-29, the last row on 2026-12-30 (one run).
 
 | tok/s | spark.cu (published) | Relay, trellis |
 |---|---:|---:|
 | One request, `T=1` | 120 | **130-137** |
 | One request, `T=0` | 138.7 | **144.8** |
 | 8 requests at once, in total | **354.9** | 207 (4 slots, the default); 262-274 (8 slots of 65K) |
-| First read of a 32K prompt | **11,171** | 4,380 |
+| First read of a 32K prompt | **11,171** | 4,976 |
 
 Relay is faster with one request; spark.cu is faster with many at once and when it reads a long prompt for the first time. With 4 slots, four of the eight
 requests run and the rest wait.
@@ -53,6 +54,23 @@ spark.cu's last two numbers come from another benchmark (SparkModelBench, Protoc
 Draft trees and repeated runs do not change the text: 34 of 34 test answers (24 short, 10 on long prompts, `T=0` and `T=1`) were identical to plain decoding
 with one active request, and identical again when repeated. The shortlist is an approximation with a safety margin (`NEMO_SLACK2`, default 8.5): on 400,000
 recorded states the largest gap was 7.25, so none would have been missed, but that is a measurement, not a guarantee.
+
+## Reading long prompts
+Since 2026-12-30 passes of 2,048 tokens or more go through faster expert kernels, and the other layers got faster too. In the engine, without the server
+(mean of 2 runs):
+
+| Prompt, tokens | Before, tok/s | Now, tok/s |
+|---|---:|---:|
+| 1,024 | 3,694 | 3,790 |
+| 2,048 | 4,090 | **4,361** |
+| 4,096 | 4,323 | **5,010** |
+| 8,192 | 4,475 | **5,358** |
+| 16,384 | 4,361 | **5,211** |
+| 32,768 | 4,229 | **5,034** |
+
+Decoding speed is the same. The new expert sums round slightly differently, so an answer to a long prompt can differ in wording from the earlier build. Checks,
+before and now: 110 of 110 questions about long notes, 45 of 45 numbers hidden in long texts, 194 of 200 GSM8K questions (these are too short to use the new
+expert kernels). `NEMO_PF=65471` goes back to the earlier expert kernels, `NEMO_NB_WIDE=0` to the earlier body kernels.
 
 ## Run
 
