@@ -26,6 +26,24 @@ separate models in the engine: this folder has its own forward pass and its own 
 Speed: NVFP4 measured on 2026-12-27, trellis on 2026-12-29, same scripts; a few percent of difference from run to run is normal. Coding tasks and tool calls
 have not been compared yet.
 
+## Compared with spark.cu
+
+[spark.cu](https://github.com/andginja/spark.cu) is another engine that runs this model on one DGX Spark. Its column holds the numbers it publishes for v12.0
+(`v12-crown`); ours were measured on 2026-12-29 with its test script on our Spark.
+
+| tok/s | spark.cu (published) | Relay, trellis |
+|---|---:|---:|
+| One request, `T=1` | 120 | **130-137** |
+| One request, `T=0` | 138.7 | **144.8** |
+| 8 requests at once, in total | **354.9** | 207 (4 slots, the default); 262-274 (8 slots of 65K) |
+| First read of a 32K prompt | **11,171** | 4,380 |
+
+Relay is faster with one request; spark.cu is faster with many at once and when it reads a long prompt for the first time. With 4 slots, four of the eight
+requests run and the rest wait.
+
+The one-request rows are the median over the script's mix of ten kinds of prompts (code, math, JSON, prose and others), so they differ from the table above.
+spark.cu's last two numbers come from another benchmark (SparkModelBench, Protocol 5), whose prompts may differ from the ones we ran.
+
 ## What is different
 - Kernels for the trellis codes (`kernels/nemo_nq.cu`, `nemo_fq.cu`, `nemo_fq2.cu`), in prompts and in decoding.
 - Draft trees (`NEMO_TREE=1`, on by default): several possible next words are checked in one pass, with one or two active requests.
