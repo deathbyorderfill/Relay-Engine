@@ -343,6 +343,7 @@ fn main() {
         "nemo-taps" => nemo::cli_taps(&a[2], &a[3], &a[4]),
         "nemo-serve" => nemo_serve(&a[2..], false),
         "nemo-trellis-serve" => nemo_serve(&a[2..], true),
+        "nemo-vision-bench" => nemo_vision::cli_bench(&a[2], &a[3..]),
         "nemo-trellis-score" => nano_trellis::nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
         "nemo-trellis-bench" => nano_trellis::nemo::cli_bench(&a[2]),
         "nemo-trellis-decbench" => nano_trellis::nemo::cli_decbench(&a[2], &a[3], a.get(4).map(|s| s.as_str()).unwrap_or("0,65535"), a.get(5).map(|s| s.as_str()).unwrap_or("1,2,3,4,16")),

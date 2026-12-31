@@ -21,8 +21,10 @@ const MAX_SIDE_DEFAULT: usize = 1540;
 
 const VKERNELS: &[&str] = &[
     "nv_im2patch", "nv_patch_conv", "nv_rmsnorm", "nv_rope_2d",
-    "nv_vit_attn", "nv_add_inplace", "nv_swiglu", "nv_gelu_tanh", "nv_patch_unfold_2x2",
+    "nv_vit_attn", "nv_add_inplace", "nv_swiglu", "nv_gelu_tanh", "nv_patch_unfold_2x2", "nv_rope_tab", "nv_vt", "nv_attn",
 ];
+/// = VA_SMEM in kernels/nemo_vision.cu
+const NV_ATTN_SMEM: u32 = 2 * (64 * 272 + 128 * 144);
 
 struct VLayer {
     att_norm: u64,
@@ -41,6 +43,10 @@ pub struct NemoVision {
     merging_layer: u64,
     adapter_in: u64,
     adapter_out: u64,
+    /// test switch: the first version's attention, one pair at a time
+    pub plain: std::cell::Cell<bool>,
+    /// test switch: time per kernel, microseconds
+    pub times: std::cell::RefCell<Option<HashMap<&'static str, f64>>>,
 }
 
 impl NemoVision {
@@ -55,6 +61,7 @@ impl NemoVision {
         let m = Module::load(cuda::cubin("nemo_vision"))?;
         let mut f = HashMap::new();
         for k in VKERNELS { f.insert(*k, m.func(k)?); }
+        f["nv_attn"].set_max_dyn_smem(NV_ATTN_SMEM as i32)?;
         let mut layers = Vec::with_capacity(VL);
         for i in 0..VL {
             let p = format!("vision_encoder.transformer.layers.{i}");
@@ -79,16 +86,25 @@ impl NemoVision {
             merging_layer: w.ptr("patch_merger.merging_layer.weight"),
             adapter_in: w.ptr("vision_language_adapter.w_in.weight"),
             adapter_out: w.ptr("vision_language_adapter.w_out.weight"),
+            plain: std::cell::Cell::new(false), times: Default::default(),
         })
     }
 
-    fn l(&self, name: &str, g: (u32, u32), b: u32, s: &Stream, a: &mut [*mut std::ffi::c_void]) -> R<()> {
-        unsafe { self.f[name].launch((g.0, g.1, 1), (b, 1, 1), 0, s.s, a)?; }
+    fn l(&self, name: &'static str, g: (u32, u32), b: u32, s: &Stream, a: &mut [*mut std::ffi::c_void]) -> R<()> {
+        self.timed(name, s, || unsafe { Ok(self.f[name].launch((g.0, g.1, 1), (b, 1, 1), if name == "nv_attn" { NV_ATTN_SMEM } else { 0 }, s.s, a)?) })
+    }
+    fn timed(&self, name: &'static str, s: &Stream, go: impl FnOnce() -> R<()>) -> R<()> {
+        if self.times.borrow().is_none() { return go(); }
+        s.sync()?;
+        let t = std::time::Instant::now();
+        go()?;
+        s.sync()?;
+        *self.times.borrow_mut().as_mut().unwrap().entry(name).or_insert(0.0) += t.elapsed().as_secs_f64() * 1e6;
         Ok(())
     }
 
     /// Chunked BF16 Tensor Core linear projection (`tc.dense` in slices of <= chunk_m rows so `skp` never overflows!).
-    fn linear(&self, tc: &Tc, w: u64, x: u64, y: u64, n: usize, k: usize, m: usize, chunk_m: usize, skp: u64, s: &Stream) -> R<()> {
+    fn linear(&self, tc: &Tc, w: u64, x: u64, y: u64, n: usize, k: usize, m: usize, chunk_m: usize, skp: u64, s: &Stream) -> R<()> { self.timed("linear", s, || {
         let mut r0 = 0usize;
         while r0 < m {
             let mc = (m - r0).min(chunk_m);
@@ -98,7 +114,7 @@ impl NemoVision {
             r0 += mc;
         }
         Ok(())
-    }
+    }) }
 
     /// Encode one or more preprocessed images into a single contiguous GPU BF16 buffer `[sum_i (hp_i/2)*(wp_i/2), 3072]`.
     pub fn encode_images(&self, images: &[ImageInput], tc: &Tc, chunk_m: usize, skp: u64, s: &Stream) -> R<DBuf> {
@@ -131,6 +147,14 @@ impl NemoVision {
             self.l("nv_patch_conv", ((VD / 8) as u32, ((np + 7) / 8) as u32), 256, s, &mut args![self.patch_conv, d_pat.ptr, d_x.ptr, np_i])?;
             self.l("nv_rmsnorm", (np as u32, 1), 256, s, &mut args![d_x.ptr, self.ln_pre, d_x.ptr, vd_i, eps])?;
 
+            // attention: tables of the rotary turns, and the values laid out by dim
+            let npad = np.div_ceil(64) * 64;
+            let npad_i = npad as i32;
+            let plain = self.plain.get();
+            let tab = |n: usize, o: usize| -> Vec<f32> { (0..n).flat_map(|p| (0..32).flat_map(move |k| { let a = p as f32 * theta.powf(-((4 * k + o) as f32) / 128.0); [a.cos(), a.sin()] })).collect() };
+            let (d_ty, d_tx) = (DBuf::from_slice(&tab(hp, 0))?, DBuf::from_slice(&tab(wp, 2))?);
+            let d_t = DBuf::new(if plain { 16 } else { npad * VD * 2 })?;
+
             let tot_vd = (np * VD) as u64;
             let tot_vm = (np * VM) as u64;
             let g_vd = ((tot_vd + 255) / 256) as u32;
@@ -141,8 +165,14 @@ impl NemoVision {
                 self.linear(tc, lay.wq, d_h.ptr, d_q.ptr, VD, VD, np, chunk_m, skp, s)?;
                 self.linear(tc, lay.wk, d_h.ptr, d_k.ptr, VD, VD, np, chunk_m, skp, s)?;
                 self.linear(tc, lay.wv, d_h.ptr, d_v.ptr, VD, VD, np, chunk_m, skp, s)?;
-                self.l("nv_rope_2d", (np as u32, 16), 64, s, &mut args![d_q.ptr, d_k.ptr, wp_i, theta])?;
-                self.l("nv_vit_attn", (((np + 7) / 8) as u32, 16), 256, s, &mut args![d_q.ptr, d_k.ptr, d_v.ptr, d_o.ptr, np_i])?;
+                if plain {
+                    self.l("nv_rope_2d", (np as u32, 16), 64, s, &mut args![d_q.ptr, d_k.ptr, wp_i, theta])?;
+                    self.l("nv_vit_attn", (((np + 7) / 8) as u32, 16), 256, s, &mut args![d_q.ptr, d_k.ptr, d_v.ptr, d_o.ptr, np_i])?;
+                } else {
+                    self.l("nv_rope_tab", (np as u32, 1), 256, s, &mut args![d_q.ptr, d_k.ptr, d_ty.ptr, d_tx.ptr, wp_i])?;
+                    self.l("nv_vt", ((npad / 64) as u32, 16), 256, s, &mut args![d_v.ptr, d_t.ptr, np_i, npad_i])?;
+                    self.l("nv_attn", (np.div_ceil(128) as u32, 16), 256, s, &mut args![d_q.ptr, d_k.ptr, d_t.ptr, d_o.ptr, np_i, npad_i])?;
+                }
                 self.linear(tc, lay.wo, d_o.ptr, d_h.ptr, VD, VD, np, chunk_m, skp, s)?;
                 self.l("nv_add_inplace", (g_vd, 1), 256, s, &mut args![d_x.ptr, d_h.ptr, tot_vd])?;
 
@@ -242,4 +272,50 @@ sys.stdout.buffer.write(arr.tobytes())
         std::ptr::copy_nonoverlapping(out.stdout.as_ptr().add(8), rgb_f32.as_mut_ptr() as *mut u8, n_floats * 4);
     }
     Ok(ImageInput { hash, hp, wp, rgb_f32 })
+}
+
+/// Test: encode pictures with the first version's attention and with the matrix-unit one; compare the results and the times.
+/// Loads only the picture weights (about 3 GiB).
+pub fn cli_bench(dir: &str, files: &[String]) -> R<()> {
+    let _dev = cuda::Device::open(0)?;
+    let v = crate::safetensors::View::open(&std::path::PathBuf::from(dir))?;
+    let w = Weights::load(&v, &|n| NemoVision::is_vision_tensor(n), false, false)?;
+    let vis = NemoVision::load(&w)?;
+    let tc = Tc::load()?;
+    let skp = DBuf::new(tc.skp_bytes)?;
+    let s = Stream::new()?;
+    let mmax = std::env::var("NEMO_MMAX").ok().and_then(|x| x.parse().ok()).unwrap_or(8192);
+    for f in files {
+        let t = std::time::Instant::now();
+        let im = [preprocess_image(&std::fs::read(f)?)?];
+        let t_read = t.elapsed().as_secs_f64();
+        let mut res: Vec<Vec<u16>> = vec![];
+        for plain in [true, false] {
+            vis.plain.set(plain);
+            let mut best = f64::MAX;
+            let mut out = vec![];
+            for _ in 0..if plain { 1 } else { 3 } {
+                let t = std::time::Instant::now();
+                let b = vis.encode_images(&im, &tc, mmax, skp.ptr, &s)?;
+                best = best.min(t.elapsed().as_secs_f64());
+                out = b.download::<u16>(b.bytes / 2)?;
+            }
+            println!("{f}: {} patches, {}: {:.3} s (file reading {:.3} s)", im[0].hp * im[0].wp, if plain { "old" } else { "new" }, best, t_read);
+            res.push(out);
+        }
+        let g = |x: &Vec<u16>, i: usize| crate::fp::bf16_to_f32(x[i]) as f64;
+        let (mut worst, mut mean, n) = (1.0f64, 0.0f64, res[0].len() / D_LLM);
+        for r in 0..n {
+            let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+            for i in r * D_LLM..(r + 1) * D_LLM { let (a, b) = (g(&res[0], i), g(&res[1], i)); ab += a * b; aa += a * a; bb += b * b; }
+            let c = ab / (aa * bb).sqrt(); mean += c / n as f64; if !(c >= worst) { worst = c; }
+        }
+        println!("   agreement old v new over {n} picture tokens: mean {mean:.6}, worst {worst:.6}");
+        *vis.times.borrow_mut() = Some(HashMap::new());
+        vis.encode_images(&im, &tc, mmax, skp.ptr, &s)?;
+        let mut l: Vec<_> = vis.times.borrow_mut().take().unwrap().into_iter().collect();
+        l.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!("   new, per kernel (ms): {}", l.iter().map(|(k, t)| format!("{k} {:.1}", t / 1e3)).collect::<Vec<_>>().join(", "));
+    }
+    Ok(())
 }

@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 #include "pdl.h"
+#include "fp4_tile.h"
 
 typedef __nv_bfloat16 bf16;
 #define B2F(x) __bfloat162float(x)
@@ -205,6 +206,136 @@ extern "C" __global__ void __launch_bounds__(256) nv_vit_attn(
         op[1] = F2B(o[1] * inv);
         op[2] = F2B(o[2] * inv);
         op[3] = F2B(o[3] * inv);
+    }
+}
+
+// 5b. The same attention on the bf16 matrix units. A block takes one head and 128 query patches (16 per warp) and walks over all
+// patches 64 keys at a time: logits, running softmax maximum, bf16 weights, then the product with the values. The next 64 keys and
+// values travel to shared memory while the current ones are worked on.
+// nv_rope_tab: the 2D rotary turn from tables of (cos, sin): ty [hp][32], tx [wp][32].   grid (Np, 1), block 256
+extern "C" __global__ void nv_rope_tab(bf16* __restrict__ Q, bf16* __restrict__ K, const float2* __restrict__ ty, const float2* __restrict__ tx, int wp) {
+    const int p = blockIdx.x, py = p / wp, px = p % wp;
+    for (int i = threadIdx.x; i < VD / 2; i += 256) {
+        const int k = i & 63;
+        const float2 r = k < 32 ? ty[py * 32 + k] : tx[px * 32 + k - 32];
+        const size_t off = (size_t)p * VD + 2 * i;
+        __nv_bfloat162* q = reinterpret_cast<__nv_bfloat162*>(Q + off); __nv_bfloat162* y = reinterpret_cast<__nv_bfloat162*>(K + off);
+        const float2 a = __bfloat1622float2(*q), b = __bfloat1622float2(*y);
+        *q = __floats2bfloat162_rn(a.x * r.x - a.y * r.y, a.x * r.y + a.y * r.x);
+        *y = __floats2bfloat162_rn(b.x * r.x - b.y * r.y, b.x * r.y + b.y * r.x);
+    }
+}
+// nv_vt: values [Np][16][128] -> [16][128][Npad], keys past Np are zero.   grid (Npad / 64, 16), block 256
+extern "C" __global__ void nv_vt(const bf16* __restrict__ V, bf16* __restrict__ T, int Np, int Npad) {
+    __shared__ __align__(16) bf16 s[64][128 + 2];
+    const int k0 = blockIdx.x * 64, h = blockIdx.y, tid = threadIdx.x;
+    for (int i = tid; i < 64 * 32; i += 256) {         // 8 bytes each
+        const int r = i >> 5, c = (i & 31) * 4;
+        uint2 v = make_uint2(0, 0);
+        if (k0 + r < Np) v = *reinterpret_cast<const uint2*>(V + (size_t)(k0 + r) * VD + h * VHD + c);
+        reinterpret_cast<uint32_t*>(&s[r][c])[0] = v.x; reinterpret_cast<uint32_t*>(&s[r][c])[1] = v.y;
+    }
+    __syncthreads();
+    for (int i = tid; i < 128 * 16; i += 256) {        // four keys of one dim
+        const int d = i >> 4, c = (i & 15) * 4;
+        __nv_bfloat162 o[2] = {__halves2bfloat162(s[c][d], s[c + 1][d]), __halves2bfloat162(s[c + 2][d], s[c + 3][d])};
+        *reinterpret_cast<uint2*>(T + ((size_t)h * 128 + d) * Npad + k0 + c) = make_uint2(*reinterpret_cast<uint32_t*>(&o[0]), *reinterpret_cast<uint32_t*>(&o[1]));
+    }
+}
+constexpr int VA_K = 272, VA_V = 144, VA_ST = 64 * VA_K + 128 * VA_V, VA_SMEM = 2 * VA_ST;      // = NV_ATTN_SMEM in nemo_vision.rs
+__device__ __forceinline__ uint32_t va_l(const void* p) { return *reinterpret_cast<const uint32_t*>(p); }
+__device__ __forceinline__ uint32_t va_p(float a, float b) { const __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *reinterpret_cast<const uint32_t*>(&v); }
+// grid (ceil(Np / 128), 16), block 256, dynamic shared memory VA_SMEM
+extern "C" __global__ void __launch_bounds__(256) nv_attn(const bf16* __restrict__ Q, const bf16* __restrict__ K, const bf16* __restrict__ T, bf16* __restrict__ O, int Np, int Npad) {
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, h = blockIdx.y;
+    const int q0 = blockIdx.x * 128, nt = Npad >> 6;
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+        const int r = q0 + warp * 16 + g + 8 * hh;
+        const bf16* qp = Q + (size_t)min(r, Np - 1) * VD + h * VHD + 2 * t;
+#pragma unroll
+        for (int st = 0; st < 8; st++) { qa[st][hh] = va_l(qp + st * 16); qa[st][2 + hh] = va_l(qp + st * 16 + 8); }
+    }
+    auto load = [&](int n) {
+        uint8_t* ks = sm + (n & 1) * VA_ST; uint8_t* vs = ks + 64 * VA_K; const int k0 = n * 64;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const int i = tid + 256 * j, r = i >> 4, c = i & 15, d = i >> 3, e = i & 7;
+            if (k0 + r < Np) cp16(ks + r * VA_K + c * 16, K + (size_t)(k0 + r) * VD + h * VHD + c * 8);
+            cp16(vs + d * VA_V + e * 16, T + ((size_t)h * 128 + d) * Npad + k0 + e * 8);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float out[16][4], mi[2] = {-INFINITY, -INFINITY}, li[2] = {0.f, 0.f};
+#pragma unroll
+    for (int c = 0; c < 16; c++) out[c][0] = out[c][1] = out[c][2] = out[c][3] = 0.f;
+    load(0);
+#pragma unroll 1
+    for (int n = 0; n < nt; n++) {
+        if (n + 1 < nt) { load(n + 1); asm volatile("cp.async.wait_group 1;" ::: "memory"); } else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        const uint8_t* ks = sm + (n & 1) * VA_ST; const uint8_t* vs = ks + 64 * VA_K; const int k0 = n * 64;
+        float l[8][4];
+#pragma unroll
+        for (int c = 0; c < 8; c++) l[c][0] = l[c][1] = l[c][2] = l[c][3] = 0.f;
+#pragma unroll
+        for (int st = 0; st < 8; st++)
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                const uint8_t* pb = ks + (c * 8 + g) * VA_K + st * 32 + 4 * t;
+                mma16(l[c], qa[st][0], qa[st][1], qa[st][2], qa[st][3], va_l(pb), va_l(pb + 16));
+            }
+        float mn[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int c = 0; c < 8; c++)
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const bool in = k0 + c * 8 + 2 * t + j < Np;
+#pragma unroll
+                for (int hh = 0; hh < 2; hh++) { float& x = l[c][2 * hh + j]; x = in ? x * 0.08838834764831845f : -INFINITY; mn[hh] = fmaxf(mn[hh], x); }
+            }
+#pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+#pragma unroll
+            for (int o = 2; o > 0; o >>= 1) mn[hh] = fmaxf(mn[hh], __shfl_xor_sync(0xffffffffu, mn[hh], o));
+            const float m = fmaxf(mi[hh], mn[hh]), al = n == 0 ? 0.f : expf(mi[hh] - m);
+            mi[hh] = m;
+            float su = 0.f;
+#pragma unroll
+            for (int c = 0; c < 8; c++)
+#pragma unroll
+                for (int j = 0; j < 2; j++) { float& x = l[c][2 * hh + j]; x = expf(x - m); su += x; }
+            li[hh] = li[hh] * al + su;
+#pragma unroll
+            for (int c = 0; c < 16; c++) { out[c][2 * hh] *= al; out[c][2 * hh + 1] *= al; }
+        }
+#pragma unroll
+        for (int st = 0; st < 4; st++) {
+            const uint32_t a0 = va_p(l[2 * st][0], l[2 * st][1]), a1 = va_p(l[2 * st][2], l[2 * st][3]);
+            const uint32_t a2 = va_p(l[2 * st + 1][0], l[2 * st + 1][1]), a3 = va_p(l[2 * st + 1][2], l[2 * st + 1][3]);
+#pragma unroll
+            for (int c = 0; c < 16; c++) {
+                const uint8_t* pb = vs + (c * 8 + g) * VA_V + st * 32 + 4 * t;
+                mma16(out[c], a0, a1, a2, a3, va_l(pb), va_l(pb + 16));
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+#pragma unroll
+        for (int o = 2; o > 0; o >>= 1) li[hh] += __shfl_xor_sync(0xffffffffu, li[hh], o);
+        const float inv = 1.0f / li[hh];
+#pragma unroll
+        for (int c = 0; c < 16; c++) *reinterpret_cast<uint32_t*>(sm + (warp * 16 + g + 8 * hh) * VA_K + (c * 8 + 2 * t) * 2) = va_p(out[c][2 * hh] * inv, out[c][2 * hh + 1] * inv);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int i = tid + 256 * j, r = i >> 4, c = i & 15;
+        if (q0 + r < Np) *reinterpret_cast<uint4*>(O + (size_t)(q0 + r) * VD + h * VHD + c * 8) = *reinterpret_cast<const uint4*>(sm + r * VA_K + c * 16);
     }
 }
 
