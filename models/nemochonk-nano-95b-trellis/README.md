@@ -134,6 +134,10 @@ others thin out with their distance from the end.
 `NEMO_SLOTS` is 4 by default. With 8 requests at once, 8 slots give 262-274 tok/s in total and 4 slots 207 (the rest wait); one of 4 running requests gets
 about 55 tok/s, one of 8 about 37.
 
+`NEMO_SHORT_FIRST=1` (off by default) reads the prompt with the least left first, so a short question does not wait for a long document. In one test a short question
+sent right after a 127K-token document got its first word in 1.3 s instead of 25.7 s; the document's own first word came about 8 s later. A prompt that was passed over
+eight times goes next.
+
 The tokenizer, chat format, HTTP server, picture encoder and draft vocabulary are shared with [`nemochonk-nano-95b`](../nemochonk-nano-95b/).
 Checks: `relay nemo-trellis-selftest <weights> <ids>`, `relay nemo-trellis-cutcheck <weights> <ids>` (save points), `relay nemo-trellis-score <weights> <ids> [out]`.
 
