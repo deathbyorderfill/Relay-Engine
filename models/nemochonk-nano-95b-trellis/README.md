@@ -55,6 +55,24 @@ Draft trees and repeated runs do not change the text: 34 of 34 test answers (24 
 with one active request, and identical again when repeated. The shortlist is an approximation with a safety margin (`NEMO_SLACK2`, default 8.5): on 400,000
 recorded states the largest gap was 7.25, so none would have been missed, but that is a measurement, not a guarantee.
 
+## Long conversations
+
+Until 2026-12-30 writing got slower as a conversation grew: past 2,048 tokens every new word compared itself with every earlier one, in kernels that spent most of
+their time waiting. Those kernels (`nm_idx_score`, `nm_topk2`, `nm_attn`, `np_score_cut`) are rewritten. One request, `T=0`, 300 new tokens on source code:
+
+| Tokens before | Before, tok/s | Now, tok/s |
+|---|---|---|
+| 3,196 | 85 | 102 |
+| 20,326 | 82 | 122 |
+| 68,596 | 60 | 112 |
+| 127,041 | 44 | 102 |
+| 222,195 | 32 | 104 |
+| 4 requests at 20,000 each | 38 each | 56 each |
+
+First reads of very long prompts are faster too (68,596 tokens: 11.3 s to 10.2 s; 127,041, of which 23,000 were known: 27.5 s to 22.8 s). Drafts no longer copy the
+recurrent state for every drafted token but write down what each one changes, which saves 1.3 GB of memory. The text is the same: every compared answer was identical to
+the earlier build. A prompt that does not fit the context is refused with HTTP 400 `context_length_exceeded`, and `/v1/models` tells the context length.
+
 ## Reading long prompts
 Since 2026-12-30 passes of 2,048 tokens or more go through faster expert kernels, and the other layers got faster too. In the engine, without the server
 (mean of 2 runs):

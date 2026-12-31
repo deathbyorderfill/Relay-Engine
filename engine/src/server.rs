@@ -95,6 +95,8 @@ pub struct GenStats { pub prefill_s: f64, pub decode_s: f64, pub rounds: u64, pu
 pub trait Engine: Send + Sync {
     /// Generate; call `emit(token)` per token, stop early when it returns false.
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String>;
+    /// tokens one sequence can hold (prompt and answer); None: the engine does not say
+    fn context(&self) -> Option<usize> { None }
     /// Exact prompt log-probabilities (full-vocab log-softmax, full-precision head), then up to `max_tokens` generated
     /// tokens with their log-probabilities. Not every engine can do it.
     fn score(&self, _r: &GenRequest) -> Result<ScoreOut, String> { Err("prompt scoring is not supported by this engine".into()) }
@@ -184,6 +186,12 @@ pub(crate) fn respond(w: &mut TcpStream, code: u16, body: &str) -> std::io::Resu
     let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Internal Server Error" };
     write!(w, "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len())?;
     w.flush()
+}
+/// a prompt that cannot fit: the wording and the code that clients look for to shorten a conversation and try again
+pub(crate) fn too_long(prompt: usize, ctx: Option<usize>) -> Option<String> {
+    let c = ctx.filter(|&c| prompt + 2 > c)?;
+    let m = format!("This model's maximum context length is {c} tokens, but the prompt has {prompt} tokens. Please shorten it.");
+    Some(obj(vec![("error", obj(vec![("message", s(&m)), ("type", s("invalid_request_error")), ("param", s("messages")), ("code", s("context_length_exceeded"))]))]).dump())
 }
 pub(crate) fn err_body(msg: &str) -> String { obj(vec![("error", obj(vec![("message", s(msg)), ("type", s("invalid_request_error"))]))]).dump() }
 

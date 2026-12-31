@@ -530,9 +530,8 @@ extern "C" __global__ void __launch_bounds__(256) np_rec_norm(const float* __res
 // S[r][s] = c * sum_h w[r][h] * relu(IQ[r][h] . IK[s]) for keys s < npad.  tile = 32 rows (128 head rows) x 128 keys.
 // IQ bf16 [m][4][128], IK bf16 [npad][128], KW [m][132] (weights at 128..131).  grid (npad/128, ceil(m/32)), block 256, smem NP_SC_SM
 constexpr int SC_RS = 272, NP_SC_SM = 2 * 128 * SC_RS;
-extern "C" __global__ void __launch_bounds__(256) np_score(const bf16* __restrict__ IQ, const bf16* __restrict__ IK, const bf16* __restrict__ KW, float* __restrict__ S, int lds, int m) { PDL_ENTRY
-    extern __shared__ __align__(16) uint8_t sm[];
-    __shared__ float w4[32][4];
+template <class OUT>
+__device__ __forceinline__ void score_tile(const bf16* __restrict__ IQ, const bf16* __restrict__ IK, const bf16* __restrict__ KW, int m, uint8_t* sm, float (*w4)[4], OUT put) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int r0 = blockIdx.y * 32, s0 = blockIdx.x * 128, nr = min(32, m - r0);
     uint8_t* qs = sm; uint8_t* ks = sm + 128 * SC_RS;
@@ -580,8 +579,13 @@ extern "C" __global__ void __launch_bounds__(256) np_score(const bf16* __restric
             o[0] = fmaf(w, fmaxf(d.x, 0.f), o[0]); o[1] = fmaf(w, fmaxf(d.y, 0.f), o[1]); o[2] = fmaf(w, fmaxf(d.z, 0.f), o[2]); o[3] = fmaf(w, fmaxf(d.w, 0.f), o[3]);
         }
         constexpr float C = 0.044194173824159216f;
-        *reinterpret_cast<float4*>(S + (size_t)(r0 + r) * lds + s0 + c4) = make_float4(o[0] * C, o[1] * C, o[2] * C, o[3] * C);
+        put(r0 + r, s0 + c4, make_float4(o[0] * C, o[1] * C, o[2] * C, o[3] * C));     // a warp holds the 128 keys of one row
     }
+}
+extern "C" __global__ void __launch_bounds__(256) np_score(const bf16* __restrict__ IQ, const bf16* __restrict__ IK, const bf16* __restrict__ KW, float* __restrict__ S, int lds, int m) { PDL_ENTRY
+    extern __shared__ __align__(16) uint8_t sm[];
+    __shared__ float w4[32][4];
+    score_tile(IQ, IK, KW, m, sm, w4, [&](int r, int c, const float4 v) { *reinterpret_cast<float4*>(S + (size_t)r * lds + c) = v; });
 }
 // exact top-2048 of S[row][0 .. nk): same selection and output order as nm_topk (keys above the 2048th largest value, then the
 // lowest-index keys equal to it; ascending). The threshold is found 11 + 11 + 10 bits at a time by counting keys per digit.
@@ -651,6 +655,214 @@ extern "C" __global__ void np_topk(const float* __restrict__ S, int lds, const i
         const uint32_t lt = (1u << lane) - 1u;
         const int gb = pg + __popc(mg & lt), eb = pe + __popc(me & lt);
         if (((mg >> lane) & 1u) || (((me >> lane) & 1u) && eb < need_eq)) o[gb + min(eb, need_eq)] = i;
+        bg += ag; be += ae;
+        __syncthreads();
+    }
+}
+
+// ---- long contexts: the same selection without storing the score matrix.
+//   1. np_pick copies one key out of every 16; np_score scores them; np_cut takes about the 192nd largest of a row's samples as its cut
+//   2. np_score_cut scores all keys and appends (key, score) only where score >= cut (about 3072 of a row)
+//   3. np_topk_list: exact top-2048 of the list, same output as nm_topk2. If a list holds >= 2048 keys the true top-2048 is inside it,
+//      whatever the cut was; lists that are too short or too long raise `bad` and the caller runs the batch the plain way.
+constexpr int LCAP = 5120;
+__device__ __forceinline__ int pick_key(int i) { return i * 16 + (int)(((uint32_t)i * 2654435761u) >> 28); }
+// grid ceil(ns / 16), block 256
+extern "C" __global__ void np_pick(const uint4* __restrict__ IK, int npad, int ns, uint4* __restrict__ O) { PDL_ENTRY
+    const int i = blockIdx.x * 16 + (threadIdx.x >> 4), q = threadIdx.x & 15;
+    if (i >= ns) return;
+    const int k = pick_key(i);
+    O[(size_t)i * 16 + q] = k < npad ? IK[(size_t)k * 16 + q] : make_uint4(0, 0, 0, 0);
+}
+// cut[row] = a value with at least `want` valid samples at or above it, within 1/256 of the range twice refined.  grid m, block 256
+extern "C" __global__ void np_cut(const float* __restrict__ S, int lds, int ns, const int* __restrict__ nk, int want, float* __restrict__ cut, int* __restrict__ cnt) { PDL_ENTRY
+    __shared__ int h[256]; __shared__ float r_[2]; __shared__ float wm[8][2];
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, n = nk[row];
+    const float* s = S + (size_t)row * lds;
+    if (tid == 0) cnt[row] = 0;
+    float lo = INFINITY, hi = -INFINITY;
+    for (int i = tid; i < ns; i += 256) if (pick_key(i) < n) { const float x = s[i]; lo = fminf(lo, x); hi = fmaxf(hi, x); }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o)); hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o)); }
+    if (lane == 0) { wm[w][0] = lo; wm[w][1] = hi; }
+    __syncthreads();
+    for (int q = 0; q < 8; q++) { lo = fminf(lo, wm[q][0]); hi = fmaxf(hi, wm[q][1]); }
+    int above = 0;
+#pragma unroll 1
+    for (int round = 0; round < 2; round++) {
+        const float sc = 256.0f / fmaxf(hi - lo, 1e-30f);
+        h[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < ns; i += 256) if (pick_key(i) < n) { const float x = s[i]; if (x >= lo && x <= hi) atomicAdd(&h[min(255, (int)((x - lo) * sc))], 1); }
+        __syncthreads();
+        if (tid == 0) {
+            int b = 255, c = above;
+            for (; b > 0; b--) { if (c + h[b] >= want) break; c += h[b]; }
+            h[0] = c; r_[0] = lo + (float)b / sc; r_[1] = b == 255 ? hi : lo + (float)(b + 1) / sc;
+        }
+        __syncthreads();
+        above = h[0]; lo = r_[0]; hi = r_[1];
+        __syncthreads();
+    }
+    if (tid == 0) cut[row] = lo;
+}
+// One block: 128 rows x up to 4096 keys, keys streamed 64 at a time through two shared-memory halves. A warp owns 8 rows: their 32 head
+// queries stay in registers as the B operand, ordered so that the four heads of a (row, key) pair end in the same thread.
+// grid (ceil(m / 128), ceil(npad / 4096)), block 512, dynamic shared memory NP_SCC_SM
+constexpr int SCC_T = 64, SCC_K = SCC_T * SC_RS, NP_SCC_SM = 2 * SCC_K + 16 * 8 * SCC_T * 4 + 128 * 16 + 128 * 8;
+extern "C" __global__ void __launch_bounds__(512) np_score_cut(const bf16* __restrict__ IQ, const bf16* __restrict__ IK, const bf16* __restrict__ KW, const float* __restrict__ cut, const int* __restrict__ nk, int* __restrict__ cnt, uint2* __restrict__ L, int m, int npad) { PDL_ENTRY
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int r0 = blockIdx.x * 128, s0 = blockIdx.y * 4096, nt = min(4096, npad - s0) / SCC_T, wr = r0 + warp * 8;
+    float* y = reinterpret_cast<float*>(sm + 2 * SCC_K) + warp * 8 * SCC_T;             // this warp's [8 rows][64 keys]
+    float4* w4 = reinterpret_cast<float4*>(sm + 2 * SCC_K + 16 * 8 * SCC_T * 4);
+    float* th = reinterpret_cast<float*>(w4 + 128); int* nn = reinterpret_cast<int*>(th + 128);
+    if (tid < 128) {
+        const int r = r0 + tid; const bool in = r < m; const bf16* w = KW + (size_t)(in ? r : 0) * 132 + 128;
+        w4[tid] = make_float4(B2F(w[0]), B2F(w[1]), B2F(w[2]), B2F(w[3])); th[tid] = in ? cut[r] : INFINITY; nn[tid] = in ? nk[r] : 0;
+    }
+    uint32_t q[4][16];                                                                  // [head][step, half]: row g of the warp
+    {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(IQ + (size_t)min(wr + g, m - 1) * 512);
+#pragma unroll
+        for (int h = 0; h < 4; h++)
+#pragma unroll
+            for (int i = 0; i < 16; i++) q[h][i] = p[h * 64 + i * 4 + t];
+    }
+    auto fetch = [&](int k) {
+        if (k < nt) {
+            uint8_t* d = sm + (k & 1) * SCC_K; const uint8_t* src = reinterpret_cast<const uint8_t*>(IK + (size_t)(s0 + k * SCC_T) * 128);
+#pragma unroll
+            for (int i = tid; i < SCC_T * 16; i += 512) cp16(d + (i >> 4) * SC_RS + (i & 15) * 16, src + i * 16);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    fetch(0);
+    const bool on = wr < m;
+#pragma unroll 1
+    for (int k = 0; k < nt; k++) {
+        fetch(k + 1);
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();
+        if (on) {
+            const uint8_t* ks = sm + (k & 1) * SCC_K;
+            const float4 wa = w4[warp * 8 + 2 * t], wb = w4[warp * 8 + 2 * t + 1];
+#pragma unroll 1
+            for (int st16 = 0; st16 < SCC_T / 16; st16++) {
+                float c[4][4];
+#pragma unroll
+                for (int h = 0; h < 4; h++) c[h][0] = c[h][1] = c[h][2] = c[h][3] = 0.f;
+                const uint8_t* pa = ks + (st16 * 16 + g) * SC_RS + 4 * t;
+#pragma unroll
+                for (int st = 0; st < 8; st++) {
+                    const uint32_t a0 = lds32(pa + st * 32), a1 = lds32(pa + st * 32 + 8 * SC_RS), a2 = lds32(pa + st * 32 + 16), a3 = lds32(pa + st * 32 + 8 * SC_RS + 16);
+#pragma unroll
+                    for (int h = 0; h < 4; h++) mma16(c[h], a0, a1, a2, a3, q[h][2 * st], q[h][2 * st + 1]);
+                }
+                constexpr float C = 0.044194173824159216f;
+                auto mix = [&](const float4 w, int i) {
+                    float o = fmaf(w.x, fmaxf(c[0][i], 0.f), 0.f); o = fmaf(w.y, fmaxf(c[1][i], 0.f), o); o = fmaf(w.z, fmaxf(c[2][i], 0.f), o); return fmaf(w.w, fmaxf(c[3][i], 0.f), o) * C;
+                };
+                const int s = st16 * 16 + g;
+                y[2 * t * SCC_T + s] = mix(wa, 0); y[(2 * t + 1) * SCC_T + s] = mix(wb, 1); y[2 * t * SCC_T + s + 8] = mix(wa, 2); y[(2 * t + 1) * SCC_T + s + 8] = mix(wb, 3);
+            }
+            __syncwarp();
+            // 16 lanes per row, two rows at a time: count, reserve, append
+            uint32_t mk[4]; int e[4], b[4]; const int l16 = lane & 15, hi = lane >> 4, s4 = s0 + k * SCC_T + l16 * 4;
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                const int r = 2 * u + hi; const float4 v = *reinterpret_cast<const float4*>(y + r * SCC_T + l16 * 4);
+                const float x = th[warp * 8 + r]; const int n = nn[warp * 8 + r];
+                mk[u] = (uint32_t)(v.x >= x && s4 < n) | (uint32_t)(v.y >= x && s4 + 1 < n) << 1 | (uint32_t)(v.z >= x && s4 + 2 < n) << 2 | (uint32_t)(v.w >= x && s4 + 3 < n) << 3;
+                e[u] = __popc(mk[u]);
+#pragma unroll
+                for (int d = 1; d < 16; d <<= 1) { const int z = __shfl_up_sync(0xffffffffu, e[u], d); if (l16 >= d) e[u] += z; }
+                b[u] = 0;
+                if (l16 == 15 && e[u]) b[u] = atomicAdd(cnt + wr + r, e[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int at = __shfl_sync(0xffffffffu, b[u], lane | 15) + e[u] - __popc(mk[u]);
+                uint32_t z = mk[u]; const int r = 2 * u + hi;
+                while (z) { const int i = __ffs(z) - 1; z &= z - 1u; if (at < LCAP) L[(size_t)(wr + r) * LCAP + at] = make_uint2((uint32_t)(s4 + i), __float_as_uint(y[r * SCC_T + l16 * 4 + i])); at++; }
+            }
+        }
+        __syncthreads();
+    }
+}
+// grid m, block 1024, dynamic shared memory 4 LCAP + 2 bitmaps of 32,768 bytes
+constexpr int BMW = 8192;
+extern "C" __global__ void __launch_bounds__(1024) np_topk_list(const uint2* __restrict__ L, const int* __restrict__ cnt, const int* __restrict__ nk, int* __restrict__ sel, int* __restrict__ bad) { PDL_ENTRY
+    extern __shared__ __align__(16) uint8_t sm[];
+    __shared__ int hist[2048]; __shared__ int ws[32]; __shared__ uint32_t lo_, hi_; __shared__ int above_; __shared__ uint32_t wlo[32], whi[32];
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, nkeys = nk[row], n = cnt[row];
+    if (nkeys <= 2048) return;
+    if (n < 2048 || n > LCAP || nkeys > BMW * 32) { if (tid == 0) atomicAdd(bad, 1); return; }
+    uint32_t* key = reinterpret_cast<uint32_t*>(sm);
+    uint32_t* bg_ = reinterpret_cast<uint32_t*>(sm) + LCAP; uint32_t* be_ = bg_ + BMW;
+    const int nw = (nkeys + 31) >> 5;
+    uint32_t l = 0xffffffffu, h = 0u;
+    for (int i = tid; i < n; i += 1024) { const uint2 e = L[(size_t)row * LCAP + i]; const uint32_t k = okey(e.y); key[i] = k; l = min(l, k); h = max(h, k); }
+    for (int i = tid; i < nw; i += 1024) { bg_[i] = 0u; be_[i] = 0u; }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { l = min(l, __shfl_xor_sync(0xffffffffu, l, o)); h = max(h, __shfl_xor_sync(0xffffffffu, h, o)); }
+    if (lane == 0) { wlo[w] = l; whi[w] = h; }
+    __syncthreads();
+    if (w == 0) {
+        l = wlo[lane]; h = whi[lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { l = min(l, __shfl_xor_sync(0xffffffffu, l, o)); h = max(h, __shfl_xor_sync(0xffffffffu, h, o)); }
+        if (lane == 0) { lo_ = l; hi_ = h; }
+    }
+    __syncthreads();
+    uint32_t lo = lo_, hi = hi_; int above = 0;      // count(key > hi) = above < 2048 <= count(key >= lo)
+    while (lo < hi) {
+        const int len = 32 - __clz(hi - lo), sh = len > 11 ? len - 11 : 0;
+        hist[tid] = 0; hist[tid + 1024] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += 1024) { const uint32_t k = key[i]; if (k >= lo && k <= hi) atomicAdd(&hist[(k - lo) >> sh], 1); }
+        __syncthreads();
+        const int h0 = 2047 - (w * 64 + lane), h1 = h0 - 32;
+        int p0 = hist[h0], p1 = hist[h1];
+        const int c0 = p0, c1 = p1;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) { const int x0 = __shfl_up_sync(0xffffffffu, p0, d), x1 = __shfl_up_sync(0xffffffffu, p1, d); if (lane >= d) { p0 += x0; p1 += x1; } }
+        p1 += __shfl_sync(0xffffffffu, p0, 31);
+        if (lane == 31) ws[w] = p1;
+        __syncthreads();
+        int b = above;
+        for (int q = 0; q < w; q++) b += ws[q];
+        p0 += b; p1 += b;
+        __syncthreads();
+        const bool in0 = p0 >= 2048 && p0 - c0 < 2048, in1 = p1 >= 2048 && p1 - c1 < 2048;
+        if (in0 || in1) { const uint32_t x = lo + ((uint32_t)(in0 ? h0 : h1) << sh); lo_ = x; hi_ = min(hi, x + ((1u << sh) - 1u)); above_ = in0 ? p0 - c0 : p1 - c1; }
+        __syncthreads();
+        lo = lo_; hi = hi_; above = above_;
+        __syncthreads();
+    }
+    const int need_eq = 2048 - above;
+    for (int i = tid; i < n; i += 1024) { const uint32_t k = key[i]; if (k >= lo) { const uint32_t x = L[(size_t)row * LCAP + i].x; atomicOr((k > lo ? bg_ : be_) + (x >> 5), 1u << (x & 31)); } }
+    __syncthreads();
+    int bg = 0, be = 0;
+    int* o = sel + (size_t)row * 2048;
+    for (int i0 = 0; i0 < nw; i0 += 1024) {          // 32 keys per thread, output in index order
+        const int i = i0 + tid;
+        uint32_t gw = i < nw ? bg_[i] : 0u, ew = i < nw ? be_[i] : 0u, any = gw | ew;
+        int sg = __popc(gw), se = __popc(ew);
+        const int ng = sg, ne = se;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) { const int x0 = __shfl_up_sync(0xffffffffu, sg, d), x1 = __shfl_up_sync(0xffffffffu, se, d); if (lane >= d) { sg += x0; se += x1; } }
+        if (lane == 31) ws[w] = sg | (se << 16);
+        __syncthreads();
+        int pg = bg, pe = be, ag = 0, ae = 0;
+#pragma unroll
+        for (int q = 0; q < 32; q++) { const int c = ws[q], cg = c & 0xFFFF, ce = c >> 16; if (q < w) { pg += cg; pe += ce; } ag += cg; ae += ce; }
+        pg += sg - ng; pe += se - ne;
+        while (any) {
+            const int q = __ffs(any) - 1; any &= any - 1u;
+            if ((gw >> q) & 1u) { o[pg + min(pe, need_eq)] = i * 32 + q; pg++; }
+            else { if (pe < need_eq) o[pg + pe] = i * 32 + q; pe++; }
+        }
         bg += ag; be += ae;
         __syncthreads();
     }

@@ -166,6 +166,7 @@ impl NemoEngine {
 }
 
 impl Engine for NemoEngine {
+    fn context(&self) -> Option<usize> { Some(env_usize("NEMO_MAXPOS", 131072)) }
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
         let (otx, orx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));

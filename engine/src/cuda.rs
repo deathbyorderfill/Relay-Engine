@@ -247,10 +247,23 @@ impl Module {
         let c = CString::new(name).unwrap();
         let mut f = std::ptr::null_mut();
         unsafe { ck(cuModuleGetFunction(&mut f, self.m, c.as_ptr()), &format!("cuModuleGetFunction({name})"))? };
+        NAMES.lock().unwrap().insert(f as usize, name.to_string());
         if self.wide { unsafe { ck(cuFuncSetAttribute(f, FUNC_ATTR_SMEM_CARVEOUT, SMEM_CARVEOUT_MAX), "cuFuncSetAttribute")?; } }
         Ok(Func { f })
     }
 }
+
+/// kernel names by handle; launches recorded while `trace` is on: (name, grid, block, stream)
+static NAMES: std::sync::Mutex<std::collections::BTreeMap<usize, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+type Traced = (String, (u32, u32, u32), (u32, u32, u32), usize);
+static TRACE: std::sync::Mutex<Vec<Traced>> = std::sync::Mutex::new(vec![]);
+static TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn func_name(f: CUfunction) -> String { NAMES.lock().unwrap().get(&(f as usize)).cloned().unwrap_or_default() }
+pub fn trace(on: bool) -> Vec<Traced> { TRACE_ON.store(on, std::sync::atomic::Ordering::Relaxed); std::mem::take(&mut *TRACE.lock().unwrap()) }
+/// kernels that may start before the launch ahead of them has ended even while overlapping launches are paused for the rest
+static PDL_SET: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static PDL_SOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_pdl_kernels(names: &[String]) { PDL_SOME.store(!names.is_empty(), std::sync::atomic::Ordering::Relaxed); *PDL_SET.lock().unwrap() = names.iter().cloned().collect(); }
 
 #[derive(Clone, Copy)]
 pub struct Func { pub f: CUfunction }
@@ -261,11 +274,21 @@ impl Func {
     /// Launch with raw argument pointers (each element points at one kernel argument value).
     pub unsafe fn launch(&self, grid: (u32, u32, u32), block: (u32, u32, u32), smem: u32, s: CUstream,
                          args: &mut [*mut c_void]) -> Result<()> {
-        if pdl() {
+        if TRACE_ON.load(std::sync::atomic::Ordering::Relaxed) { TRACE.lock().unwrap().push((func_name(self.f), grid, block, s as usize)); }
+        if SKIP_SOME.load(std::sync::atomic::Ordering::Relaxed) && SKIP.lock().unwrap().contains(&func_name(self.f)) { return Ok(()); }
+        let (mut a, mut na) = ([LaunchAttr { id: 6, pad: 0, val: [0u8; 64] }, LaunchAttr { id: 8, pad: 0, val: [0u8; 64] }], 0usize);
+        if pdl() || PDL_SOME.load(std::sync::atomic::Ordering::Relaxed) && PDL_SET.lock().unwrap().contains(&func_name(self.f)) {
             // programmatic dependent launch: the kernel may start before its predecessor ends (kernels call griddepcontrol.wait)
-            let mut a = LaunchAttr { id: 6, pad: 0, val: [0u8; 64] };
-            a.val[0] = 1;
-            let cfg = LaunchConfig { gx: grid.0, gy: grid.1, gz: grid.2, bx: block.0, by: block.1, bz: block.2, smem, s, attrs: &mut a, nattr: 1 };
+            a[0].val[0] = 1; na = 1;
+        }
+        if PRIO_SOME.load(std::sync::atomic::Ordering::Relaxed) {
+            let n = func_name(self.f);
+            if let Some(x) = PRIO.lock().unwrap().iter().find(|x| x.0 == n || x.1 == s as usize && x.1 != 0) {
+                a[na].id = 8; a[na].val[..4].copy_from_slice(&x.2.to_ne_bytes()); na += 1;
+            }
+        }
+        if na > 0 {
+            let cfg = LaunchConfig { gx: grid.0, gy: grid.1, gz: grid.2, bx: block.0, by: block.1, bz: block.2, smem, s, attrs: a.as_mut_ptr(), nattr: na as u32 };
             return ck(cuLaunchKernelEx(&cfg, self.f, args.as_mut_ptr(), std::ptr::null_mut()), "cuLaunchKernelEx");
         }
         ck(cuLaunchKernel(self.f, grid.0, grid.1, grid.2, block.0, block.1, block.2, smem, s,
@@ -362,6 +385,14 @@ impl Stream {
 
 #[repr(C)] struct LaunchAttr { id: u32, pad: u32, val: [u8; 64] }
 #[repr(C)] struct LaunchConfig { gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, smem: u32, s: CUstream, attrs: *mut LaunchAttr, nattr: u32 }
+static SKIP_SOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SKIP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+/// Measurement only: launches of these kernels are left out (what a pass would take without them; its result is garbage).
+pub fn set_skip_kernels(v: &[String]) { SKIP_SOME.store(!v.is_empty(), std::sync::atomic::Ordering::Relaxed); *SKIP.lock().unwrap() = v.to_vec(); }
+static PRIO_SOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRIO: std::sync::Mutex<Vec<(String, usize, i32)>> = std::sync::Mutex::new(vec![]);
+/// Launch priority by kernel name or by stream (name empty): lower numbers go first when kernels of several streams wait for the GPU.
+pub fn set_prio(v: Vec<(String, usize, i32)>) { PRIO_SOME.store(!v.is_empty(), std::sync::atomic::Ordering::Relaxed); *PRIO.lock().unwrap() = v; }
 /// FERRITE_PDL=1 (default on sm_121a): launch every kernel with programmatic stream serialization
 static PDL_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn set_pdl_paused(v: bool) { PDL_PAUSED.store(v, std::sync::atomic::Ordering::Relaxed); }

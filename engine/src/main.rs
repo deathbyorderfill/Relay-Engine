@@ -47,7 +47,7 @@ fn usage() -> ! {
                   test-dflash | test-tree | test-tools | bench-pass | head-err | tokenize | chat-render | serve-echo
   NemoChonk-95B:  nemo-serve <dir> [addr] [--no-vision] | nemo-selftest | nemo-score | nemo-bench | nemo-head-err | nemo-capture
                   nemo-gemm-bench | nemo-taps | nemo-gen | mistral-test | mistral-tokenize | mistral-chat-render | mistral-serve-echo
-  NemoChonk-95B, trellis weights:  nemo-trellis-serve <dir> [addr] [--no-vision] | nemo-trellis-selftest | nemo-trellis-score
+  NemoChonk-95B, trellis weights:  nemo-trellis-serve <dir> [addr] [--no-vision] | nemo-trellis-selftest | nemo-trellis-soak | nemo-trellis-score
                   nemo-trellis-bench | nemo-trellis-decbench | nemo-trellis-pfbench | nemo-trellis-pfcheck | nemo-trellis-cutcheck
   NemoChonk-422B: flash-serve <dir> [addr] | flash-bench | flash-spec-bench | flash-route-probe | flash-score | flash-capture | flash-gen");
     std::process::exit(2)
@@ -346,11 +346,15 @@ fn main() {
         "nemo-vision-bench" => nemo_vision::cli_bench(&a[2], &a[3..]),
         "nemo-trellis-score" => nano_trellis::nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
         "nemo-trellis-bench" => nano_trellis::nemo::cli_bench(&a[2]),
+        "nemo-trellis-pdltune" => nano_trellis::nemo::cli_pdltune(&a[2], &a[3], a.get(4).map(|s| s.as_str()).unwrap_or("4"), a.get(5).map(|s| s.as_str()).unwrap_or("")),
         "nemo-trellis-decbench" => nano_trellis::nemo::cli_decbench(&a[2], &a[3], a.get(4).map(|s| s.as_str()).unwrap_or("0,65535"), a.get(5).map(|s| s.as_str()).unwrap_or("1,2,3,4,16")),
         "nemo-trellis-pfcheck" => nano_trellis::nemo::cli_pfcheck(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1024), a.get(5).map(|s| s.as_str()).unwrap_or("0,65535"), a.get(6).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX)),
         "nemo-trellis-cutcheck" => nano_trellis::nemo::cli_cutcheck(&a[2], &a[3]),
         "nemo-trellis-pfbench" => nano_trellis::nemo::cli_pfbench(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1024),
             &a.get(5).map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect::<Vec<usize>>()).unwrap_or_else(|| vec![1024, 4096, 8192, 32768])),
+        "nemo-trellis-pfskip" => nano_trellis::nemo::cli_pfskip(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(8192)),
+        "nemo-trellis-wrbench" => nano_trellis::nemo::cli_wrbench(&a[2]),
+        "nemo-trellis-soak" => nano_trellis::nemo::cli_soak(&a[2], &a[3], a.get(4).and_then(|x| x.parse().ok()).unwrap_or(1024), a.get(5).and_then(|x| x.parse().ok()).unwrap_or(300)),
         "nemo-trellis-selftest" => nano_trellis::nemo::cli_selftest(&a[2], &a[3]),
         "nemo-score" => nemo::cli_score(&a[2], &a[3], a.get(4).map(|s| s.as_str())),
         "nemo-gemm-bench" => nemo::cli_gemm_bench(&a[2]),

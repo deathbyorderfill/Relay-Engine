@@ -5,7 +5,7 @@ use super::chat;
 use super::parse::{Ev, Parser};
 use super::tok::Tekken;
 use crate::json::{py_dumps, Json};
-use crate::server::{err_body, now, obj, read_req, respond, s, salt_of, Detok, Engine, GenRequest, GenStats, MustCall, StopScan, REQ_ID};
+use crate::server::{err_body, too_long, now, obj, read_req, respond, s, salt_of, Detok, Engine, GenRequest, GenStats, MustCall, StopScan, REQ_ID};
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -87,8 +87,11 @@ impl Server {
                 Err(e) => respond(w, 400, &err_body(&e)),
             };
             match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
-                ("GET", "/v1/models") => respond(&mut w, 200, &obj(vec![("object", s("list")), ("data", Json::Arr(vec![
-                    obj(vec![("id", s(&self.model)), ("object", s("model")), ("created", Json::Int(now())), ("owned_by", s("ferrite"))])]))]).dump())?,
+                ("GET", "/v1/models") => {
+                    let mut v = vec![("id", s(&self.model)), ("object", s("model")), ("created", Json::Int(now())), ("owned_by", s("ferrite"))];
+                    if let Some(c) = self.engine.context() { v.push(("max_model_len", Json::Int(c as i64))); v.push(("context_length", Json::Int(c as i64))); }
+                    respond(&mut w, 200, &obj(vec![("object", s("list")), ("data", Json::Arr(vec![obj(v)]))]).dump())?
+                }
                 ("GET", "/health") => respond(&mut w, 200, "{}")?,
                 ("POST", "/tokenize") => post(&mut w, &|w, b| self.tokenize(w, b))?,
                 ("POST", "/v1/chat/completions") => post(&mut w, &|w, b| self.chat(w, b))?,
@@ -175,6 +178,7 @@ impl Server {
             Ok(x) => x,
             Err(e) => return respond(w, 400, &err_body(&e)),
         };
+        if let Some(e) = too_long(g.prompt.len(), self.engine.context()) { return respond(w, 400, &e); }
         let stream = flag(body, "stream");
         let return_ids = flag(body, "return_token_ids");
         let id = format!("chatcmpl-ferrite{:016x}", REQ_ID.fetch_add(1, Ordering::Relaxed));
@@ -244,6 +248,7 @@ impl Server {
             Ok(g) => g,
             Err(e) => return respond(w, 400, &err_body(&e)),
         };
+        if let Some(e) = too_long(g.prompt.len(), self.engine.context()) { return respond(w, 400, &e); }
         g.client = w.try_clone().ok().map(Arc::new);
         let stream = flag(body, "stream");
         let show_special = body.get("skip_special_tokens").and_then(|x| x.as_bool()) == Some(false);
