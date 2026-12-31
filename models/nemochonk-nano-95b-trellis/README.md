@@ -134,6 +134,18 @@ others thin out with their distance from the end.
 `NEMO_SLOTS` is 4 by default. With 8 requests at once, 8 slots give 262-274 tok/s in total and 4 slots 207 (the rest wait); one of 4 running requests gets
 about 55 tok/s, one of 8 about 37.
 
+Since 2026-12-31 the attention's keys, values and indexer keys are stored as the 8-bit codes they were already rounded to (and the buffers of an old attention path are
+gone). The text is the same bit for bit. With 262K tokens per conversation, 8 mixed short requests, 300 tokens each, `T=0`:
+
+| | Before, 4 slots | Now, 4 slots | Now, 8 slots |
+|---|---:|---:|---:|
+| Memory of the engine | 67.9 GiB | 60.6 GiB | 68.8 GiB |
+| 8 requests at once, in total | 220 tok/s | 223 tok/s | **282-298 tok/s** |
+| Longest wait for a first word | 5.6-6.3 s | 5.8-6.2 s | 0.1-0.4 s |
+| One request | 116 tok/s | 119 tok/s | 118 tok/s |
+
+A pass over one word takes about 1 % longer up to some 32K tokens (14.2 instead of 14.0 ms).
+
 `NEMO_SHORT_FIRST=1` (off by default) reads the prompt with the least left first, so a short question does not wait for a long document. In one test a short question
 sent right after a 127K-token document got its first word in 1.3 s instead of 25.7 s; the document's own first word came about 8 s later. A prompt that was passed over
 eight times goes next.
