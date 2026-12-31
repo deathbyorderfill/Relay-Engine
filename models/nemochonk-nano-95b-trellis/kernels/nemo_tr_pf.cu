@@ -920,7 +920,7 @@ extern "C" __global__ void __launch_bounds__(1024) np_topk_list(const uint2* __r
         p0 += b; p1 += b;
         __syncthreads();
         const bool in0 = p0 >= 2048 && p0 - c0 < 2048, in1 = p1 >= 2048 && p1 - c1 < 2048;
-        if (in0 || in1) { const uint32_t x = lo + ((uint32_t)(in0 ? h0 : h1) << sh); lo_ = x; hi_ = min(hi, x + ((1u << sh) - 1u)); above_ = in0 ? p0 - c0 : p1 - c1; }
+        if (in0 || in1) { const uint32_t x = lo + ((uint32_t)(in0 ? h0 : h1) << sh); lo_ = x; hi_ = x + min(hi - x, (1u << sh) - 1u); above_ = in0 ? p0 - c0 : p1 - c1; }
         __syncthreads();
         lo = lo_; hi = hi_; above = above_;
         __syncthreads();

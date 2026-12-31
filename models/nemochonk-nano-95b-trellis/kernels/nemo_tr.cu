@@ -871,7 +871,7 @@ extern "C" __global__ void nm_topk2(const float* __restrict__ S, int cap, const 
         const bool in0 = p0 >= 2048 && p0 - c0 < 2048, in1 = p1 >= 2048 && p1 - c1 < 2048;
         if (in0 || in1) {
             const uint32_t l = lo + ((uint32_t)(in0 ? h0 : h1) << sh);
-            lo_ = l; hi_ = min(hi, l + ((1u << sh) - 1u)); above_ = in0 ? p0 - c0 : p1 - c1;
+            lo_ = l; hi_ = l + min(hi - l, (1u << sh) - 1u); above_ = in0 ? p0 - c0 : p1 - c1;
         }
         __syncthreads();
         lo = lo_; hi = hi_; above = above_;

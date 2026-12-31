@@ -184,6 +184,8 @@ const LIST_CAP: usize = 5120;
 const PF_KERNELS: &[(&str, i32)] = &[("np_tiles", 0), ("np_fill", 0), ("np_e1", 128 * 144 + 64 * 288 + 128 * 8 + 64 * 8), ("np_e2", 4 * (128 * 64 + 512 + 64 * 144 + 512 + 256) + 128 * 144 + 512 + 512), ("np_mask", 0), ("np_rec", 0), ("np_rec1", 0), ("np_rec_norm", 0),
     ("np_score", 2 * 128 * 272), ("np_score_cut", 2 * 64 * 272 + 32768 + 3072), ("np_pick", 0), ("np_cut", 0), ("np_topk_list", 4 * LIST_CAP as i32 + 65536), ("np_topk", 0), ("np_attn", 16 * 4112 + 256 * 80 + 128), ("np_t4", 2 * 128 * (80 + 272)), ("nd_g4_c1", 0), ("nd_g4_c2", 0), ("nd_g4_c3", 0), ("nd_g4_c4", 0), ("nd_e2", 0)];
 /// NEMO_DK bits: decode-pass kernels: trunk products in one long-run launch, stage-2 experts with many reads in flight, copy + snap in one
+/// length of a row of scores: nm_topk2 reads them 4 at a time, so every row has to start on 16 bytes
+fn score_ld(maxpos: usize) -> usize { (maxpos + 3) & !3 }
 /// kernels/nemo_nq.cu: name, dynamic shared memory
 const NQ_KERNELS: &[(&str, i32)] = &[("nq_x", 0), ("nq_e1_1", 82 << 10), ("nq_e1_2", 90 << 10), ("nq_e1_4", 68 << 10), ("nq_e1_8", 99 << 10), ("nq_tiles", 0), ("nq_p1", 99 << 10), ("nq_p2", 97 << 10), ("nq_tiles2", 0), ("nq_p1b", 99 << 10), ("nq_p2b", 99 << 10), ("nq_comb", 0), ("nq_e2", 62 << 10), ("nq_e2_c2", 44 << 10), ("nq_e2_s3", 38 << 10), ("nq_list", 27 << 10), ("nq_e2p", 98 << 10)];
 const DK_G4: usize = 1; const DK_E2: usize = 2; const DK_Q8: usize = 4;
@@ -579,7 +581,7 @@ impl Nemo {
             yc: z(mm * GDP_C * 2)?, nn: z(mm * 1536 * 2)?, mo: z(mm * D * 2)?, h1: z(mm * 12288 * 2)?, fo: z(mm * D * 2)?, ro: z(mm * D * 2)?,
             rl: z(mm * 512 * 4)?, ids: z(mm * 10 * 4)?, wts: z(mm * 10 * 4)?, z: z(mm * 768 * 2)?, xq8: z(mm * 768)?, xs8: z(mm * 32)?, nl: z(nq_t * 4448 * 2)?, nm: z((nq_t * 512).max((513 + mm * 10 / 256) << 10))?, nw: z(nq_t * 4)?, nx: z(nq_r * 4448)?, ns: z((nq_r * 32).max(if nq_t > 0 { ((513 + mm * 10 / 128) << 14).max((513 + mm * 10 / 256) * 3 << 14) } else { 0 }))?, ea: z(mm * 10 * 4096 * 2 + mm * 10 * 128)?, eo: z(mm * 10 * 768 * 4)?,
             ey: z(mm * 768 * 2)?, eyn: z(mm * 768 * 2)?, qin: z(mm * D * 2)?, iq: z(mm * 512 * 2)?, kw: z(mm * 132 * 2)?, ikn: z(mm * 128 * 2)?, ao: z(mm * 4096 * 2)?,
-            sel: z(mm * TOPK * 4)?, score: z(score_rows * maxpos * 4)?, hfin: z(mm * D * 2)?, logits: z(lmax * VOCAB * 4)?, amax: z(mm * 4)?, prob: z(mm * 4)?, cut: z(lmax * 4)?, cids: z(lmax * SCREEN_CAP * 4)?, ccnt: z(lmax * 4)?, clog: z(lmax * SCREEN_CAP * 4)?, ent: z((512 + mm * 10 / 64 + 1) * 3 * 4)?, est: z(513 * 4)?, yb: z(mm * 1536 * 4)?, prs: z(mm * 10 * 4)?, nexp: z(16)?,
+            sel: z(mm * TOPK * 4)?, score: z(score_rows * score_ld(maxpos) * 4)?, hfin: z(mm * D * 2)?, logits: z(lmax * VOCAB * 4)?, amax: z(mm * 4)?, prob: z(mm * 4)?, cut: z(lmax * 4)?, cids: z(lmax * SCREEN_CAP * 4)?, ccnt: z(lmax * 4)?, clog: z(lmax * SCREEN_CAP * 4)?, ent: z((512 + mm * 10 / 64 + 1) * 3 * 4)?, est: z(513 * 4)?, yb: z(mm * 1536 * 4)?, prs: z(mm * 10 * 4)?, nexp: z(16)?,
             tok: z(mm * 4)?, rpos: z(mm * 4)?, nk: z(mm * 4)?, gfirst: z(mm * 4)?, gcnt: z(mm * 4)?, glast: z(mm * 4)?, tails: z(32 * mm * 8)?, gstate: z(32 * mm * 8)?,
             kdst: z(NATT * mm * 8)?, vdst: z(NATT * mm * 8)?, ikdst: z(NATT * mm * 8)?, kc: z(NATT * mm * 8)?, vc: z(NATT * mm * 8)?, ikc: z(NATT * mm * 8)?,
             qc: z(mm * 4096 * 2)?, vt: z(256 * dctx * 2)?, lg: z(lgb)?, pb: z(lgb / 2)?, mask: z(lgb / 64)?,
@@ -1142,8 +1144,8 @@ impl Nemo {
                     r0 += mc;
                 }
             } else {
-                // score + exact top-2048 for rows whose context exceeds 2048 keys, a few rows at a time (score buffer is rows x maxpos)
-                let cap = self.maxpos; let rows_per = (b.score.bytes / (cap * 4)).max(1);
+                // score + exact top-2048 for rows whose context exceeds 2048 keys, a few rows at a time (score buffer is rows x score_ld(maxpos))
+                let cap = score_ld(self.maxpos); let rows_per = (b.score.bytes / (cap * 4)).max(1);
                 let mut r0 = 0;
                 while r0 < m {
                     let mc = rows_per.min(m - r0);

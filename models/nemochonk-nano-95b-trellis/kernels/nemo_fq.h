@@ -315,7 +315,7 @@ template <int C, bool MLP, int CU = C> __device__ __forceinline__ void bulk(cons
         const uint8_t* b = sm + (q & 1) * BST; const uint8_t* xb = b + t * 32; auto xf = [&](int c, int tl) { return *reinterpret_cast<const uint4*>(xb + (c * 8 + g) * XB + tl * 16); };
         if (C == CU || warp < 4) { LW<C> v; fetch<C>(v, b + XT + warp * WP, l); sums<C, 8>(acc, v, l, xf); }
         else { LW<CU> v; fetch<CU>(v, b + XT + 4 * WP + (warp - 4) * WU, l); sums<CU, 8>(acc, v, l, xf); }
-        if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bar[2 + (q & 1)])) : "memory");
+        __syncwarp(); if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bar[2 + (q & 1)])) : "memory");
     }
     const float* sr = reinterpret_cast<const float*>(a.q) + m0;
 #pragma unroll
@@ -355,7 +355,7 @@ template <int C> __device__ __forceinline__ void bulk16(const Args& a, const uin
         const uint8_t* b = sm + (q & 1) * BST; const uint8_t* xb = b + t * 32; auto xf = [&](int c, int tl) { return *reinterpret_cast<const uint4*>(xb + (c * 8 + g) * XB + tl * 16); };
         LW<C> v; fetch<C>(v, b + XH + gp * WP, l);
         if (h) sums1<C, 16, 1>(acc, v, l, xf); else sums1<C, 16, 0>(acc, v, l, xf);
-        if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bar[2 + (q & 1)])) : "memory");
+        __syncwarp(); if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bar[2 + (q & 1)])) : "memory");
     }
     // as finish(): results as bf16 through shared memory, all rows at once
     const float* sr = reinterpret_cast<const float*>(a.q) + m0; const Mat& mt = a.m[mi]; const int nr = min(128, M - m0), rb = nb - mt.b0; bf16* ex = reinterpret_cast<bf16*>(sm);

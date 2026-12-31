@@ -255,7 +255,7 @@ extern "C" __global__ void __launch_bounds__(544, 1) nb_d(const Args a, const ui
         if (!tl) wait(&bx[k & 1], k >> 1);
         wait(&bw[s], q / 3);
         const uint4* wa = reinterpret_cast<const uint4*>(sm + 2 * UXS + s * UW + warp * 1024) + l; const uint4 a0 = wa[0], a1 = wa[32];
-        if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bw[3 + s])) : "memory");
+        __syncwarp(); if (l == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(sadr(&bw[3 + s])) : "memory");
         const uint8_t* xb = sm + (k & 1) * UXS + t * 32 + g * XB + tl * 16;
 #pragma unroll
         for (int c0 = 0; c0 < 16; c0 += 4) {
