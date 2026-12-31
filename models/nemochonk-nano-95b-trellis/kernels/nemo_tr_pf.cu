@@ -369,16 +369,25 @@ template <int W> __device__ __forceinline__ int rk_at(int q) { return q % (32 / 
 struct RecBuf { float4 k[RT][4][32]; float vv[RT][3][32]; float gt[RT][32]; float al[RT]; float sb[RT][3]; };
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float silu1(float x) { return x / (1.0f + expf(-x)); }
+// the chip's own exponent and reciprocal (2^-22): far below the bf16 rounding that follows
+__device__ __forceinline__ float ex2_hw(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float rcp_hw(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float rsq_hw(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float silu_hw(float x) { return x * rcp_hw(1.f + ex2_hw(fmaxf(x, -80.f) * -1.44269504f)); }
 __device__ __forceinline__ float red8s(float x) { x += __shfl_xor_sync(0xffffffffu, x, 1); x += __shfl_xor_sync(0xffffffffu, x, 2); x += __shfl_xor_sync(0xffffffffu, x, 4); return x; }
-template <int W> __device__ __forceinline__ void rec(const bf16* __restrict__ U, int ldu, const bf16* __restrict__ AB, int ldab, const uint64_t* __restrict__ tails,
+// One-go form (np_rec1), equal up to rounding: a token's four products with the state are taken together, S before the token, and corrected for the updates in between with the products of its
+// keys (RecGram, by the helpers): d_j = a S k_j + sum over i < j of cf_i (k_i k_j), S = a S + sum cf_j k_j. A thread holds 16 columns of two state rows, so that a key is read once for both.
+struct RecGram { float g[RT][8]; };                          // 0 1, 0 2, 1 2, 0 q, 1 q, 2 q
+template <int W, bool ONE = false> __device__ __forceinline__ void rec(const bf16* __restrict__ U, int ldu, const bf16* __restrict__ AB, int ldab, const uint64_t* __restrict__ tails,
                                       const bf16* __restrict__ Wq, const bf16* __restrict__ Wk, const bf16* __restrict__ Wv,
                                       const float* __restrict__ A_log, const float* __restrict__ dt_bias,
                                       const int* __restrict__ gfirst, const int* __restrict__ gcnt, const uint64_t* __restrict__ gstate, float* __restrict__ YB,
                                       // save points inside the pass: the state after row cutr[i] (ascending, nc of them) also goes to cutd[i] + coff
-                                      const int* __restrict__ cutr, const uint64_t* __restrict__ cutd, int nc, int coff, RecBuf* buf) {
+                                      const int* __restrict__ cutr, const uint64_t* __restrict__ cutd, int nc, int coff, RecBuf* buf, RecGram* gram = nullptr) {
     const int h = blockIdx.x >> 1, gr = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, vb = (blockIdx.x & 1) * 32;
     const int r0 = gfirst[gr], cnt = gcnt[gr];
-    if (warp >= W) {
+    constexpr int WW = ONE ? W / 2 : W;                      // warps with state rows
+    if (warp >= WW) {
         const bf16* tail = reinterpret_cast<const bf16*>(tails[r0]);        // [3][16896], index 2 newest
         const float ea = expf(A_log[h]), db = dt_bias[h];
         const int j = lane >> 3, cg = lane & 7, v = vb + lane;
@@ -405,7 +414,7 @@ template <int W> __device__ __forceinline__ void rec(const bf16* __restrict__ U,
         auto prep = [&](int c0) {
             RecBuf& B = buf[(c0 / RT) & 1];
             const int n = min(RT, cnt - c0);
-            for (int tt = warp - W; tt < n; tt += REC_H) {
+            for (int tt = warp - WW; tt < n; tt += REC_H) {
                 uint4 ra[4][2]; float rv[4][3];
 #pragma unroll
                 for (int tap = 0; tap < 4; tap++) {
@@ -425,21 +434,35 @@ template <int W> __device__ __forceinline__ void rec(const bf16* __restrict__ U,
                     for (int i = 0; i < 16; i++) ac[i] = fmaf(x[i], fw[tap][i], ac[i]);
                 }
 #pragma unroll
-                for (int i = 0; i < 16; i++) { ac[i] = B2F(F2B(silu1(ac[i]))); nk = fmaf(ac[i], ac[i], nk); }
-                const float rk = 1.0f / sqrtf(red8s(nk) + 1e-6f);
+                for (int i = 0; i < 16; i++) { ac[i] = B2F(F2B(ONE ? silu_hw(ac[i]) : silu1(ac[i]))); nk = fmaf(ac[i], ac[i], nk); }
+                const float rk = ONE ? rsq_hw(red8s(nk) + 1e-6f) : 1.0f / sqrtf(red8s(nk) + 1e-6f);
                 float4* o = B.k[tt][j];
 #pragma unroll
                 for (int i = 0; i < 4; i++) o[rk_at<W>(cg * 4 + i)] = make_float4(ac[4 * i] * rk, ac[4 * i + 1] * rk, ac[4 * i + 2] * rk, ac[4 * i + 3] * rk);
+                if (ONE) {
+                    float e[3] = {0.f, 0.f, 0.f};
+#pragma unroll
+                    for (int q = 0; q < 3; q++) {
+                        const bool up = q == 0 ? j & 1 : j >> 1;          // the partner has it the other way round
+#pragma unroll
+                        for (int i = 0; i < 8; i++) { const float a = ac[i], b = ac[i + 8], got = __shfl_xor_sync(0xffffffffu, up ? a : b, 8 * (q + 1)); e[q] = fmaf(up ? b : a, got, e[q]); }
+                        e[q] *= rk * __shfl_xor_sync(0xffffffffu, rk, 8 * (q + 1)); e[q] += __shfl_xor_sync(0xffffffffu, e[q], 8 * (q + 1));
+                    }
+#pragma unroll
+                    for (int q = 0; q < 3; q++) e[q] = red8s(e[q]);
+                    float* G = gram[(c0 / RT) & 1].g[tt];
+                    if (lane == 0) { G[0] = e[0]; G[1] = e[1]; G[3] = e[2]; } else if (lane == 8) { G[2] = e[2]; G[4] = e[1]; } else if (lane == 16) G[5] = e[0];
+                }
 #pragma unroll
                 for (int q = 0; q < 3; q++) {
                     float a = 0.f;
 #pragma unroll
                     for (int tap = 0; tap < 4; tap++) a = fmaf(rv[tap][q], fv[q][tap], a);
-                    B.vv[tt][q][lane] = B2F(F2B(silu1(a)));
+                    B.vv[tt][q][lane] = B2F(F2B(ONE ? silu_hw(a) : silu1(a)));
                 }
-                B.gt[tt][lane] = silu1(gate);
+                B.gt[tt][lane] = ONE ? silu_hw(gate) : silu1(gate);
             }
-            if (warp == W && lane < n) {
+            if (warp == WW && lane < n) {
                 const bf16* ab = AB + (size_t)(r0 + c0 + lane) * ldab;
                 const float z = B2F(ab[h]) + db;
                 B.al[lane] = expf(-ea * (z > 20.0f ? z : logf(1.0f + expf(z))));
@@ -452,6 +475,65 @@ template <int W> __device__ __forceinline__ void rec(const bf16* __restrict__ U,
         for (int c0 = 0; c0 < cnt; c0 += RT) { if (c0 + RT < cnt) prep(c0 + RT); __syncthreads(); }
         return;
     }
+    if constexpr (ONE) {
+        constexpr int N = 128 / W, F = N / 4, RW = 2;                // columns of a thread, in pieces of 4
+        const int vl = (warp * 32 + lane) / W * RW, v = vb + vl, half = lane % W;
+        float s[RW][N]; float4* S4 = reinterpret_cast<float4*>(reinterpret_cast<float*>(gstate[gr]) + (size_t)h * 8192 + v * 128 + half * N);
+#pragma unroll
+        for (int i = 0; i < F * RW; i++) { const float4 f = S4[(i / F) * 32 + i % F]; float* z = s[i / F] + 4 * (i % F); z[0] = f.x; z[1] = f.y; z[2] = f.z; z[3] = f.w; }
+        auto save = [&](float4* C4) {
+#pragma unroll
+            for (int i = 0; i < F * RW; i++) { const float* z = s[i / F] + 4 * (i % F); C4[(i / F) * 32 + i % F] = make_float4(z[0], z[1], z[2], z[3]); }
+        };
+        int ci = 0, nx = nc > 0 ? cutr[0] : -1;
+        __syncthreads();
+        for (int c0 = 0; c0 < cnt; c0 += RT) {
+            const RecBuf& B = buf[(c0 / RT) & 1]; const RecGram& M = gram[(c0 / RT) & 1];
+            const int n = min(RT, cnt - c0);
+#pragma unroll 1
+            for (int tt = 0; tt < n; tt++) {
+                const float alpha = B.al[tt]; const float* g = M.g[tt]; float k[4][N], d[4 * RW];
+#pragma unroll
+                for (int j = 0; j < 4; j++) { const float4* k4 = B.k[tt][j] + half;
+#pragma unroll
+                    for (int i = 0; i < F; i++) { const float4 f = k4[i * W]; k[j][4 * i] = f.x; k[j][4 * i + 1] = f.y; k[j][4 * i + 2] = f.z; k[j][4 * i + 3] = f.w; } }
+#pragma unroll
+                for (int q = 0; q < 4 * RW; q++) d[q] = 0.f;
+#pragma unroll
+                for (int i = 0; i < N; i++)
+#pragma unroll
+                    for (int q = 0; q < RW; q++) { s[q][i] *= alpha;
+#pragma unroll
+                        for (int j = 0; j < 4; j++) d[4 * q + j] = fmaf(s[q][i], k[j][i], d[4 * q + j]); }
+#pragma unroll
+                for (int o = 1; o < W; o <<= 1)
+#pragma unroll
+                    for (int q = 0; q < 4 * RW; q++) d[q] += __shfl_xor_sync(0xffffffffu, d[q], o);
+                float cf[RW][3]; const float b0 = B.sb[tt][0], b1 = B.sb[tt][1], b2 = B.sb[tt][2], g0 = g[0], g1 = g[1], g2 = g[2], g3 = g[3], g4 = g[4], g5 = g[5];
+#pragma unroll
+                for (int q = 0; q < RW; q++) { float* e = d + 4 * q;
+                    const float c0_ = b0 * (B.vv[tt][0][vl + q] - e[0]);
+                    const float c1_ = b1 * (B.vv[tt][1][vl + q] - fmaf(c0_, g0, e[1]));
+                    const float c2_ = b2 * (B.vv[tt][2][vl + q] - fmaf(c1_, g2, fmaf(c0_, g1, e[2])));
+                    e[3] = fmaf(c2_, g5, fmaf(c1_, g4, fmaf(c0_, g3, e[3]))); cf[q][0] = c0_; cf[q][1] = c1_; cf[q][2] = c2_;
+                }
+#pragma unroll
+                for (int j = 0; j < 3; j++)
+#pragma unroll
+                    for (int q = 0; q < RW; q++)
+#pragma unroll
+                        for (int i = 0; i < N; i++) s[q][i] = fmaf(cf[q][j], k[j][i], s[q][i]);
+                if (half < RW) { float o = d[3];
+#pragma unroll
+                    for (int q = 1; q < RW; q++) if (half == q) o = d[4 * q + 3];
+                    YB[(size_t)(r0 + c0 + tt) * 1536 + h * 64 + v + half] = B2F(F2B(o * 0.08838834764831845f)) * B.gt[tt][vl + half]; }
+                if (r0 + c0 + tt == nx) { save(reinterpret_cast<float4*>(reinterpret_cast<float*>(cutd[ci] + (uint64_t)coff) + (size_t)h * 8192 + v * 128 + half * N)); ci++; nx = ci < nc ? cutr[ci] : -1; }
+            }
+            __syncthreads();
+        }
+        save(S4);
+        return;
+    } else {
     constexpr int N = 128 / W, P = N / 16;                 // columns of a thread, its partial sums
     const int vl = (warp * 32 + lane) / W, v = vb + vl, half = lane % W;
     float s[N];
@@ -501,10 +583,13 @@ template <int W> __device__ __forceinline__ void rec(const bf16* __restrict__ U,
     }
 #pragma unroll
     for (int i = 0; i < N / 4; i++) S4[i] = make_float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
+    }
 }
 #define REC(N, W) extern "C" __global__ void __launch_bounds__(32 * (W + REC_H)) N(const bf16* __restrict__ U, int ldu, const bf16* __restrict__ AB, int ldab, const uint64_t* __restrict__ tails, const bf16* __restrict__ Wq, const bf16* __restrict__ Wk, const bf16* __restrict__ Wv, const float* __restrict__ A_log, const float* __restrict__ dt_bias, const int* __restrict__ gfirst, const int* __restrict__ gcnt, const uint64_t* __restrict__ gstate, float* __restrict__ YB,  const int* __restrict__ cutr, const uint64_t* __restrict__ cutd,  int nc, int coff) { PDL_ENTRY __shared__ __align__(16) RecBuf buf[2]; rec<W>(U, ldu, AB, ldab, tails, Wq, Wk, Wv, A_log, dt_bias, gfirst, gcnt, gstate, YB, cutr, cutd, nc, coff, buf); }
+#define REC1(N, W) extern "C" __global__ void __launch_bounds__(32 * (W / 2 + REC_H)) N(const bf16* __restrict__ U, int ldu, const bf16* __restrict__ AB, int ldab, const uint64_t* __restrict__ tails, const bf16* __restrict__ Wq, const bf16* __restrict__ Wk, const bf16* __restrict__ Wv, const float* __restrict__ A_log, const float* __restrict__ dt_bias, const int* __restrict__ gfirst, const int* __restrict__ gcnt, const uint64_t* __restrict__ gstate, float* __restrict__ YB,  const int* __restrict__ cutr, const uint64_t* __restrict__ cutd,  int nc, int coff) { PDL_ENTRY __shared__ __align__(16) RecBuf buf[2]; __shared__ RecGram gram[2]; rec<W, true>(U, ldu, AB, ldab, tails, Wq, Wk, Wv, A_log, dt_bias, gfirst, gcnt, gstate, YB, cutr, cutd, nc, coff, buf, gram); }
 // W threads share a state row, W warps the 32 rows of a block; the sums are added in the same order whatever W is
 REC(np_rec, 4)
+REC1(np_rec1, 8)
 // per-head RMS norm (serial sum over the 64 values, products not fused, as in nm_gdp_rec9) and gain.  thread = (row, head).
 // grid ceil(24 m / 256), block 256
 // grid (ceil(24 * m * 16 / 256), 1), block 256: 16 threads per 64-float head (100% coalesced float4 loads + uint2 bf16 stores, 0 spills)

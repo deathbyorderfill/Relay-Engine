@@ -376,3 +376,21 @@ template <int C> __device__ __forceinline__ void bulk16(const Args& a, const uin
 #define FQ(NAME, C, CT, MLP, CU) extern "C" __global__ void __maxnreg__(224) NAME(const Args a, const uint8_t* X, int K, int M) { gemm<C, CT, MLP, CU>(*reinterpret_cast<SB<CT>*>(sm), a, X, K, M); }
 #define FB(NAME, C, MLP, CU) extern "C" __global__ void __launch_bounds__(288) NAME(const Args a, const uint8_t* X, int K, int M) { bulk<C, MLP, CU>(a, X, K, M); }
 #define FB2(NAME, C) extern "C" __global__ void __launch_bounds__(544) NAME(const Args a, const uint8_t* X, int K, int M) { bulk16<C>(a, X, K, M); }
+// Long prompt passes: a matrix is taken apart once per pass, one byte per weight in the order in which the products take them, and multiplied from there. Same bits as bulk16().
+// Half stage = 256 outputs x 64 columns: [16 warps][2][32 lanes] of 16 bytes.
+constexpr int UW = 16384;
+// grid (groups of all matrices of the launch) x 256
+template <int C> __device__ __forceinline__ void unpack(const uint8_t* W, uint8_t* D) { PDL_LAUNCH; PDL_WAIT;
+    const int tid = threadIdx.x, wp = tid >> 5, l = tid & 31, up = (l - 4) & 31; const bool top = l < 4;
+    LW<C> v; load<C>(v, W + (size_t)blockIdx.x * (lw(C) * 1024), wp, l); uint8_t* d = D + (size_t)blockIdx.x * (2 * UW);
+#pragma unroll
+    for (int h = 0; h < 2; h++)
+#pragma unroll
+        for (int tl = 0; tl < 2; tl++) {
+            const int u = 4 * h + 2 * tl; const uint32_t c0 = coarse<C>(v, u), c1 = coarse<C>(v, u + 1), s0 = __shfl_sync(~0u, c0, up), s1 = __shfl_sync(~0u, c1, up), p0 = top ? s1 : s0, p1 = top ? s0 : s1;
+#pragma unroll
+            for (int j = 0; j < 2; j++)
+                *reinterpret_cast<uint4*>(d + tl * UW + ((wp * 2 + h) * 2 + j) * 512 + l * 16) = make_uint4(step<C>(v, u, 2 * j, p0, c0), step<C>(v, u + 1, 2 * j, p1, c1), step<C>(v, u, 2 * j + 1, p0, c0), step<C>(v, u + 1, 2 * j + 1, p1, c1));
+        }
+}
+#define FU(NAME, C) extern "C" __global__ void __launch_bounds__(256) NAME(const uint8_t* W, uint8_t* D) { unpack<C>(W, D); }

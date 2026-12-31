@@ -30,7 +30,7 @@ have not been compared yet.
 ## Compared with spark.cu
 
 [spark.cu](https://github.com/andginja/spark.cu) is another engine that runs this model on one DGX Spark. Its column holds the numbers it publishes for v12.0
-(`v12-crown`); ours were measured with its test script on our Spark on 2026-12-29, the last row on 2026-12-30 (one run).
+(`v12-crown`); ours were measured with its test script on our Spark on 2026-12-29, the last row on 2026-12-30 (one run, before the second round under "Reading long prompts").
 
 | tok/s | spark.cu (published) | Relay, trellis |
 |---|---:|---:|
@@ -74,7 +74,23 @@ recurrent state for every drafted token but write down what each one changes, wh
 the earlier build. A prompt that does not fit the context is refused with HTTP 400 `context_length_exceeded`, and `/v1/models` tells the context length.
 
 ## Reading long prompts
-Since 2026-12-30 passes of 2,048 tokens or more go through faster expert kernels, and the other layers got faster too. In the engine, without the server
+Second round, 2026-12-31. Time to the first word through the server, one request, source code, best of 2-3 runs:
+
+| Prompt, tokens | Before | Now | Now, tok/s |
+|---|---:|---:|---:|
+| 1,460 | 0.41 s | 0.33 s | 4,465 |
+| 4,819 | 1.00 s | 0.85 s | 5,682 |
+| 9,972 | 2.05 s | 1.74 s | 5,746 |
+| 20,302 | 4.09 s | 3.47 s | 5,848 |
+| 41,885 | 8.81 s | 7.37 s | 5,682 |
+| 72,538 | 16.35 s | 13.06 s | 5,553 |
+
+Experts take their tokens in groups of 256, the recurrence does a token's four products in one go, and the steps around the feed-forward matrices no longer write
+out what only the next step reads. Prompts round slightly differently, so wording can differ from the earlier build. Checks, before and now: 198 of 200 GSM8K problems asked
+behind 4,100-token documents and 199 of 200 numbers hidden in them, the same ones missed; loss on 66,000 tokens of text +0.004 +- 0.006 (mean of 7 runs each).
+Passes of 1,024 and 8,192 tokens now give the same bits. `NEMO_NQ256=0 NEMO_REC1=0 NEMO_DIRECT=0 NEMO_NB_UNPACK=0 NEMO_PX_MIN=2048` goes back.
+
+First round: since 2026-12-30 passes of 2,048 tokens or more go through faster expert kernels, and the other layers got faster too. In the engine, without the server
 (mean of 2 runs):
 
 | Prompt, tokens | Before, tok/s | Now, tok/s |

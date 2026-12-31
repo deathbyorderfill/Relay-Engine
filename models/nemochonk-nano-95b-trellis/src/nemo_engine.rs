@@ -68,7 +68,8 @@ struct DraftNode { tok: u32, parent: i32, prob: f32 }
 struct Seq {
     job: Job, t0: Instant, slot: usize, fed: usize, gen: usize, rng: Rng, t_first: Option<Instant>, cached: usize,
     /// sampled, already sent, not yet run through the backbone; `drafts` (linear) or `tree` (branching) are the MTP guesses after it
-    next: Option<u32>, drafts: Vec<u32>, dprob: Vec<f32>, tree: Vec<DraftNode>, out: Vec<u32>, used_id: u64, look: Lookup,
+    next: Option<u32>, /// times a shorter prompt was read first
+    passed: u32, drafts: Vec<u32>, dprob: Vec<f32>, tree: Vec<DraftNode>, out: Vec<u32>, used_id: u64, look: Lookup,
     /// the prompt's `keys`, and where to leave save points while reading it
     key: Vec<u64>, marks: Vec<(usize, u8)>,
     /// resumed exactly at a save point: its last hidden state is row 0 of the backbone output until sampled
@@ -509,6 +510,10 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
     let mut clock = 0u64;
     let mut prefill_turn = true;
     let shared_chunk = env_usize("NEMO_SHARED_CHUNK", 1024);
+    // NEMO_SHORT_FIRST=1: of several prompts still to be read, the one with the least left goes first, so a short question does not wait for a long document.
+    // One that was passed over OVERTAKE times goes next.
+    let short_first = env_usize("NEMO_SHORT_FIRST", 0) != 0;
+    const OVERTAKE: u32 = 8;
     // a save point at least this often while a prompt is read
     let gap = env_usize("NEMO_SAVE_GAP", 8192).max(1);
     loop {
@@ -554,7 +559,7 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             let marks = marks(&j.r.prompt, cut);
             clock += 1; h.busy = true; h.salt = j.r.salt; h.used = clock;
             let seed = j.r.seed.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ clock.wrapping_mul(0x9E3779B97F4A7C15));
-            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, drafts: vec![], dprob: vec![], tree: vec![], out: vec![], used_id: clock, look: Lookup::default(), key, marks,
+            seqs.push(Seq { job: j, t0: Instant::now(), slot: si, fed: n, gen: 0, rng: Rng(seed | 1), t_first: None, cached: n, next: None, passed: 0, drafts: vec![], dprob: vec![], tree: vec![], out: vec![], used_id: clock, look: Lookup::default(), key, marks,
                 at_ck: n > 0, rounds: 0, drafted: 0, accepted: 0, img_embs, img_pos });
         }
         if seqs.is_empty() { continue; }
@@ -583,12 +588,16 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             continue;
         }
         // choose the pass: alternate between a prefill chunk and a decode step when both are waiting
-        let pf = seqs.iter().position(|s| s.fed < s.job.r.prompt.len());
+        let open = |s: &Seq| s.fed < s.job.r.prompt.len();
+        let pf = if short_first {
+            (0..seqs.len()).filter(|&i| open(&seqs[i])).min_by_key(|&i| (seqs[i].passed < OVERTAKE, seqs[i].job.r.prompt.len() - seqs[i].fed, seqs[i].used_id))
+        } else { seqs.iter().position(open) };
         let dec: Vec<usize> = (0..seqs.len()).filter(|&i| seqs[i].next.is_some()).collect();
         let do_prefill = pf.is_some() && (dec.is_empty() || prefill_turn);
         prefill_turn = !prefill_turn;
         if do_prefill {
             let i = pf.unwrap();
+            if short_first { for k in 0..seqs.len() { if k == i { seqs[k].passed = 0; } else if seqs[k].fed < seqs[k].job.r.prompt.len() { seqs[k].passed += 1; } } }
             let (si, fed, plen) = (seqs[i].slot, seqs[i].fed, seqs[i].job.r.prompt.len());
             // large chunks are faster; while other sequences are decoding, smaller ones keep their pauses short
             let n = (plen - fed).min(if dec.is_empty() { m.mmax } else { m.mmax.min(shared_chunk) });

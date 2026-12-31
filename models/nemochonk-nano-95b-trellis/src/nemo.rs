@@ -181,11 +181,11 @@ pub struct Nemo {
 /// kernels/nemo_pf.cu: name, dynamic shared memory
 /// entries of one row's key list in kernels/nemo_tr_pf.cu (LCAP)
 const LIST_CAP: usize = 5120;
-const PF_KERNELS: &[(&str, i32)] = &[("np_tiles", 0), ("np_fill", 0), ("np_e1", 128 * 144 + 64 * 288 + 128 * 8 + 64 * 8), ("np_e2", 4 * (128 * 64 + 512 + 64 * 144 + 512 + 256) + 128 * 144 + 512 + 512), ("np_mask", 0), ("np_rec", 0), ("np_rec_norm", 0),
+const PF_KERNELS: &[(&str, i32)] = &[("np_tiles", 0), ("np_fill", 0), ("np_e1", 128 * 144 + 64 * 288 + 128 * 8 + 64 * 8), ("np_e2", 4 * (128 * 64 + 512 + 64 * 144 + 512 + 256) + 128 * 144 + 512 + 512), ("np_mask", 0), ("np_rec", 0), ("np_rec1", 0), ("np_rec_norm", 0),
     ("np_score", 2 * 128 * 272), ("np_score_cut", 2 * 64 * 272 + 32768 + 3072), ("np_pick", 0), ("np_cut", 0), ("np_topk_list", 4 * LIST_CAP as i32 + 65536), ("np_topk", 0), ("np_attn", 16 * 4112 + 256 * 80 + 128), ("np_t4", 2 * 128 * (80 + 272)), ("nd_g4_c1", 0), ("nd_g4_c2", 0), ("nd_g4_c3", 0), ("nd_g4_c4", 0), ("nd_e2", 0)];
 /// NEMO_DK bits: decode-pass kernels: trunk products in one long-run launch, stage-2 experts with many reads in flight, copy + snap in one
 /// kernels/nemo_nq.cu: name, dynamic shared memory
-const NQ_KERNELS: &[(&str, i32)] = &[("nq_x", 0), ("nq_e1_1", 82 << 10), ("nq_e1_2", 90 << 10), ("nq_e1_4", 68 << 10), ("nq_e1_8", 99 << 10), ("nq_tiles", 0), ("nq_p1", 99 << 10), ("nq_p2", 97 << 10), ("nq_e2", 62 << 10), ("nq_e2_c2", 44 << 10), ("nq_e2_s3", 38 << 10), ("nq_list", 27 << 10), ("nq_e2p", 98 << 10)];
+const NQ_KERNELS: &[(&str, i32)] = &[("nq_x", 0), ("nq_e1_1", 82 << 10), ("nq_e1_2", 90 << 10), ("nq_e1_4", 68 << 10), ("nq_e1_8", 99 << 10), ("nq_tiles", 0), ("nq_p1", 99 << 10), ("nq_p2", 97 << 10), ("nq_tiles2", 0), ("nq_p1b", 99 << 10), ("nq_p2b", 99 << 10), ("nq_comb", 0), ("nq_e2", 62 << 10), ("nq_e2_c2", 44 << 10), ("nq_e2_s3", 38 << 10), ("nq_list", 27 << 10), ("nq_e2p", 98 << 10)];
 const DK_G4: usize = 1; const DK_E2: usize = 2; const DK_Q8: usize = 4;
 /// NEMO_PF bits: the prefill kernels of nemo_pf.cu for passes of >= TC_MIN rows
 const PF_MOE: usize = 1; const PF_REC: usize = 2; const PF_ATT: usize = 4; const PF_MTP: usize = 8; const PF_GEMM: usize = 16; const PF_T4: usize = 32; const PF_X: usize = 64;
@@ -577,7 +577,7 @@ impl Nemo {
         let b = Bufs {
             r: z(mm * 3 * D * 2)?, xmix: z(mm * D * 2)?, xsc: z(mm * D * 2)?, xffn: z(mm * D * 2)?, xq: z(mm * D * 2)?, u: z(mm * GDP_U * 2)?, ab: z(mm * 96 * 2)?,
             yc: z(mm * GDP_C * 2)?, nn: z(mm * 1536 * 2)?, mo: z(mm * D * 2)?, h1: z(mm * 12288 * 2)?, fo: z(mm * D * 2)?, ro: z(mm * D * 2)?,
-            rl: z(mm * 512 * 4)?, ids: z(mm * 10 * 4)?, wts: z(mm * 10 * 4)?, z: z(mm * 768 * 2)?, xq8: z(mm * 768)?, xs8: z(mm * 32)?, nl: z(nq_t * 4448 * 2)?, nm: z(nq_t * 512)?, nw: z(nq_t * 4)?, nx: z(nq_r * 4448)?, ns: z((nq_r * 32).max(if nq_t > 0 { (513 + mm * 10 / 128) << 14 } else { 0 }))?, ea: z(mm * 10 * 4096 * 2 + mm * 10 * 128)?, eo: z(mm * 10 * 768 * 4)?,
+            rl: z(mm * 512 * 4)?, ids: z(mm * 10 * 4)?, wts: z(mm * 10 * 4)?, z: z(mm * 768 * 2)?, xq8: z(mm * 768)?, xs8: z(mm * 32)?, nl: z(nq_t * 4448 * 2)?, nm: z((nq_t * 512).max((513 + mm * 10 / 256) << 10))?, nw: z(nq_t * 4)?, nx: z(nq_r * 4448)?, ns: z((nq_r * 32).max(if nq_t > 0 { ((513 + mm * 10 / 128) << 14).max((513 + mm * 10 / 256) * 3 << 14) } else { 0 }))?, ea: z(mm * 10 * 4096 * 2 + mm * 10 * 128)?, eo: z(mm * 10 * 768 * 4)?,
             ey: z(mm * 768 * 2)?, eyn: z(mm * 768 * 2)?, qin: z(mm * D * 2)?, iq: z(mm * 512 * 2)?, kw: z(mm * 132 * 2)?, ikn: z(mm * 128 * 2)?, ao: z(mm * 4096 * 2)?,
             sel: z(mm * TOPK * 4)?, score: z(score_rows * maxpos * 4)?, hfin: z(mm * D * 2)?, logits: z(lmax * VOCAB * 4)?, amax: z(mm * 4)?, prob: z(mm * 4)?, cut: z(lmax * 4)?, cids: z(lmax * SCREEN_CAP * 4)?, ccnt: z(lmax * 4)?, clog: z(lmax * SCREEN_CAP * 4)?, ent: z((512 + mm * 10 / 64 + 1) * 3 * 4)?, est: z(513 * 4)?, yb: z(mm * 1536 * 4)?, prs: z(mm * 10 * 4)?, nexp: z(16)?,
             tok: z(mm * 4)?, rpos: z(mm * 4)?, nk: z(mm * 4)?, gfirst: z(mm * 4)?, gcnt: z(mm * 4)?, glast: z(mm * 4)?, tails: z(32 * mm * 8)?, gstate: z(32 * mm * 8)?,
@@ -627,7 +627,7 @@ impl Nemo {
         let lst = DBuf::new(lst_off[2] as usize + 256)?;
         let stage = std::cell::RefCell::new(cuda::Pinned::new(128 * 1024)?);
         let pf = env_usize("NEMO_PF", 0xFFFF);
-        Ok(Nemo { body, _mnq: mnq, _nq_bufs: nq_bufs, trial: Default::default(), cuts: vec![], cutr: z(CUTS * 4)?, cutd: z(CUTS * 8)?, pf, px_min: env_usize("NEMO_PX_MIN", 2048).max(TC_MIN), ovl_pf: env_bool("NEMO_OVERLAP_PF", true), skip_max: env_usize("NEMO_SKIP_MAX", 32) as i32, g4_min: env_usize("NEMO_G4_MIN", 5), g4_mode: env_usize("NEMO_G4", 1), g4_on: Default::default(), skip: Default::default(), dk: env_usize("NEMO_DK", 0xFFFF), _mpf: mpf, cache_only: std::cell::Cell::new(false), t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
+        Ok(Nemo { body, _mnq: mnq, _nq_bufs: nq_bufs, trial: Default::default(), cuts: vec![], cutr: z(CUTS * 4)?, cutd: z(CUTS * 8)?, pf, px_min: env_usize("NEMO_PX_MIN", 384).max(TC_MIN), ovl_pf: env_bool("NEMO_OVERLAP_PF", true), skip_max: env_usize("NEMO_SKIP_MAX", 32) as i32, g4_min: env_usize("NEMO_G4_MIN", 5), g4_mode: env_usize("NEMO_G4", 1), g4_on: Default::default(), skip: Default::default(), dk: env_usize("NEMO_DK", 0xFFFF), _mpf: mpf, cache_only: std::cell::Cell::new(false), t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
             cap_alias: std::cell::RefCell::new(HashMap::new()), in_gemms: std::cell::Cell::new(false), fp4, _fp4_bufs: fp4_bufs, s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
             head4, slack4: std::env::var("NEMO_SLACK4").ok().and_then(|x| x.parse().ok()).unwrap_or(4.0), head2, slack2: std::env::var("NEMO_SLACK2").ok().and_then(|x| x.parse().ok()).unwrap_or(8.5), head8, mx8, _mx8_bufs: mx8_bufs, tc, skp, tc_small: env_bool("NEMO_TC_SMALL", true), _dev: dev, s, _m: m, f, emb: w.ptr("tok_embeddings.weight"), w, blocks, gdp, att, mtp, out_w, readout, full, slots, b, mmax, maxpos, lmax, cpos, graphs: Default::default(), mtp_graphs: Default::default(), graphs_on: env_bool("NEMO_GRAPH", true), tree_on: std::cell::Cell::new(false), pass: std::cell::Cell::new(None), dense_ctx,
             draft_vocab, draft_head, frequent,
@@ -939,6 +939,14 @@ impl Nemo {
         let (w0, w1, w2, r0, r1, r2) = (p.wr[0], p.wr[1], p.wr[2], p.ret[0], p.ret[1], p.ret[2]);
         self.l("nm_write_read", (m as u32, 1), 1024, &mut args![r, u, ld, u2, ld, w0, w1, w2, r0, r1, r2, nrd, d0, d1])
     }
+    /// long passes: the step before a body matrix can make its input rows (NEMO_DIRECT=0: never)
+    fn direct(&self, w: u64, m: usize) -> Option<&super::nemo_fq::Body> { if m < TC_MIN || self.cap.borrow().is_some() || env_usize("NEMO_DIRECT", 1) == 0 { return None; } self.body.as_ref().filter(|b| b.direct(w)) }
+    /// attention write, then the read of the feed-forward block whose first matrix is w1
+    fn write_ffn(&self, blk: &Block, w1: u64, m: usize, q8: bool) -> R<()> {
+        let (b, p, f) = (&self.b, &blk.att_port, &blk.ffn_port);
+        if let (true, Some(bd)) = (q8, self.direct(w1, m)) { return self.kp("nb_wr", || bd.from_write(w1, b.r.ptr, b.mo.ptr, p.wr, p.ret, f.norm, f.read, m, self.side.get(), self.cs())); }
+        self.write_reads(p, b.mo.ptr, 0, m, &[(f.read, f.norm, b.xffn.ptr, q8)])
+    }
     fn norm(&self, x: u64, ldx: usize, n: usize, w: u64, y: u64, ldy: usize, m: usize) -> R<()> {
         let (ldx_, n_, ldy_, eps) = (ldx as i32, n as i32, ldy as i32, 1e-5f32);
         self.l("nm_norm", (m as u32, 1), 256, &mut args![x, ldx_, n_, w, y, ldy_, eps])
@@ -954,7 +962,8 @@ impl Nemo {
         if x_snapped { self.gemm(w1, x, D, h, hid, true, hid, D, m)?; } else { self.lin8(w1, x, D, h, hid, hid, D, m)?; }
         let (ld, n_) = (hid as i32, hid as i32);
         if self.fuse && self.trunk_q8 {
-            self.l("nm_act_q8", (m as u32, 1), 1024, &mut args![h, ld, n_])?;
+            if let Some(bd) = self.direct(w2, m) { self.kp("nb_act", || bd.from_act(w2, h, m, self.side.get(), self.cs()))?; }
+            else { self.l("nm_act_q8", (m as u32, 1), 1024, &mut args![h, ld, n_])?; }
             self.gemm(w2, h, hid, y, D, true, D, hid, m)?;
         } else {
             self.l("nm_act", (m as u32, 1), 256, &mut args![h, ld, n_])?;
@@ -1007,7 +1016,7 @@ impl Nemo {
             if pf_rec {
                 let (yb, ldab, m_) = (b.yb.ptr, 96i32, m as i32);
                 let (cutr, cutd, nc, coff) = (self.cutr.ptr, self.cutd.ptr, self.cuts.len() as i32, (T_BYTES + gi * 24 * 8192 * 4) as i32);
-                self.lp("np_rec", (48, ng as u32), 384, &mut args![u, ldu, ab, ldab, tails, cq, ck, cv, al, db, gf, gc, gs, yb, cutr, cutd, nc, coff])?;
+                self.lp(if env_usize("NEMO_REC1", 1) != 0 { "np_rec1" } else { "np_rec" }, (48, ng as u32), 384, &mut args![u, ldu, ab, ldab, tails, cq, ck, cv, al, db, gf, gc, gs, yb, cutr, cutd, nc, coff])?;
                 // the last three input rows before each save point (the pass's own start is at least three rows back)
                 for &(r, at) in &self.cuts {
                     let ckp = self.slots[self.pass.get().ok_or("save points in a shared pass")?.0].ck.ptr + (at * CK_BYTES + gi * 3 * GDP_C * 2) as u64;
@@ -1238,16 +1247,28 @@ impl Nemo {
         let pf_moe = self.pf & PF_MOE != 0 && m >= TC_MIN && self.tc.is_some() && self.expert_a8 && self.expert_a8_2 && self.sparse_w2;
         if self.expert_a8 && mo.nq.is_none() && !(self.fuse && m < TC_MIN) && !pf_moe { self.q8(b.z.ptr, 768, 768, 32, 0, m)?; }
         let (tab, z, ldz, ea, eo) = (mo.tab.ptr, b.z.ptr, 768i32, b.ea.ptr, b.eo.ptr);
-        let p = (m * 10) as u32;
+        let p = (m * 10) as u32; let mut half = false;          // expert outputs in bf16
         if let Some(tab) = &mo.nq {
             let (tab, entp, prsp, nx, pp, xq, xs) = (tab.ptr, b.ent.ptr, b.prs.ptr, b.nexp.ptr, p as i32, b.xq8.ptr, b.xs8.ptr);
             self.lp("nq_x", (m as u32, 1), 192, &mut args![z, xq, xs])?;
             if self.pf & PF_X != 0 && m >= self.px_min {
                 let (est, msk, xp, sc, tiles) = (b.est.ptr, b.nm.ptr, b.nx.ptr, b.ns.ptr, 512 + p / 128);
+                if self.fuse && env_usize("NEMO_NQ256", 1) != 0 {
+                    half = true;
+                    let tiles = 512 + p / 256;
+                    self.lp("nq_tiles2", (1, 1), 1024, &mut args![ids, pp, est, entp, nx])?;
+                    self.lp("np_fill", (512, 1), 256, &mut args![ids, pp, est, prsp])?;
+                    self.lp("nq_p1b", (8, tiles), 512, &mut args![tab, entp, nx, prsp, xq, xs, xp, sc, msk])?;
+                    let pk = sc + ((tiles as u64) << 15); self.lp("nq_p2b", (6, tiles), 512, &mut args![tab, entp, nx, prsp, xp, sc, msk, eo, pk])?;
+                } else {
                 self.lp("nq_tiles", (1, 1), 1024, &mut args![ids, pp, est, entp, nx])?;
+                if env_usize("NEMO_TILESTAT", 0) != 0 {           // measurement: rows per expert and tiles of this pass
+                    self.cs().sync()?; let v: Vec<i32> = b.est.download(513)?; let c: Vec<usize> = v.windows(2).map(|w| (w[1] - w[0]) as usize).collect(); let t = |n: usize| c.iter().map(|x| x.div_ceil(n)).sum::<usize>();
+                    let mut o = c.clone(); o.sort(); eprintln!("tiles rows {m}: experts used {} | median {} p90 {} max {} | tiles of 64 {} 128 {} 256 {} 512 {}", c.iter().filter(|x| **x > 0).count(), o[256], o[460], o[511], t(64), t(128), t(256), t(512));
+                }
                 self.lp("np_fill", (512, 1), 256, &mut args![ids, pp, est, prsp])?;
                 self.lp("nq_p1", (4, tiles), 512, &mut args![tab, entp, nx, prsp, xq, xs, xp, sc, msk])?;
-                self.lp("nq_p2", (6, tiles), 512, &mut args![tab, entp, nx, prsp, xp, sc, msk, eo])?;
+                self.lp("nq_p2", (6, tiles), 512, &mut args![tab, entp, nx, prsp, xp, sc, msk, eo])?; }
             } else {
             let (k, tiles) = if m >= TC_MIN {
                 let est = b.est.ptr;
@@ -1355,7 +1376,7 @@ impl Nemo {
         let ey = b.ey.ptr;
         if self.fuse {
             let (en, eyn) = (mo.enorm, b.eyn.ptr);
-            self.l("nm_combine_norm", (m as u32, 1), 256, &mut args![eo, wts, en, eyn])?;
+            self.l(if half { "nq_comb" } else { "nm_combine_norm" }, (m as u32, 1), 256, &mut args![eo, wts, en, eyn])?;
         } else {
             self.l("nm_combine", (m as u32, 1), 256, &mut args![eo, wts, ey])?;
             self.norm(ey, 768, 768, mo.enorm, b.eyn.ptr, 768, m)?;
@@ -1740,13 +1761,13 @@ impl Nemo {
             match blk.ffn {
                 Ffn::None => self.write_reads(&blk.att_port, b.mo.ptr, 0, m, &next)?,
                 Ffn::Dense => {
-                    self.write_reads(&blk.att_port, b.mo.ptr, 0, m, &[(blk.ffn_port.read, blk.ffn_port.norm, b.xffn.ptr, q8)])?;
+                    self.write_ffn(blk, blk.dw1, m, q8)?;
                     self.ffn(blk.dw1, blk.dw2, 12288, b.xffn.ptr, b.fo.ptr, m, q8)?;
                     self.write_reads(&blk.ffn_port, b.fo.ptr, 0, m, &next)?;
                 }
                 Ffn::Moe => {
                     let mo = blk.moe.as_ref().unwrap();
-                    self.write_reads(&blk.att_port, b.mo.ptr, 0, m, &[(blk.ffn_port.read, blk.ffn_port.norm, b.xffn.ptr, q8)])?;
+                    self.write_ffn(blk, mo.sw1, m, q8)?;
                     if early {
                         self.ffn(mo.sw1, mo.sw2, 4096, b.xffn.ptr, b.fo.ptr, m, q8)?;
                         self.ev_join.wait_on(&self.s)?;
@@ -2235,6 +2256,7 @@ pub fn cli_pfcheck(dir: &str, ids_path: &str, chunk: usize, sets: &str, ntok: us
             }
             pos += m;
         }
+        if let Ok(f) = std::env::var("NEMO_NLL") { std::fs::write(f, nll.iter().map(|x| format!("{x:.5}\n")).collect::<String>())?; }      // loss of every token
         let cnt = nll.len() as f64;
         let mean = nll.iter().sum::<f64>() / cnt;
         let hit = top.iter().zip(&ids[1..]).filter(|(a, b)| a == b).count() as f64 / cnt;
