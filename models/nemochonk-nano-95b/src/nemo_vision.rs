@@ -45,6 +45,10 @@ pub struct NemoVision {
     adapter_out: u64,
     /// test switch: the first version's attention, one pair at a time
     pub plain: std::cell::Cell<bool>,
+    /// test switch: old attention, but with the table version of the rotary turn (a change of rounding only)
+    pub plain_tab: std::cell::Cell<bool>,
+    /// test switch: at every layer compare both attentions on the same input with a double-precision reference
+    pub check: std::cell::Cell<bool>,
     /// test switch: time per kernel, microseconds
     pub times: std::cell::RefCell<Option<HashMap<&'static str, f64>>>,
 }
@@ -86,7 +90,7 @@ impl NemoVision {
             merging_layer: w.ptr("patch_merger.merging_layer.weight"),
             adapter_in: w.ptr("vision_language_adapter.w_in.weight"),
             adapter_out: w.ptr("vision_language_adapter.w_out.weight"),
-            plain: std::cell::Cell::new(false), times: Default::default(),
+            plain: std::cell::Cell::new(false), plain_tab: std::cell::Cell::new(false), check: std::cell::Cell::new(false), times: Default::default(),
         })
     }
 
@@ -160,18 +164,30 @@ impl NemoVision {
             let g_vd = ((tot_vd + 255) / 256) as u32;
             let g_vm = ((tot_vm + 255) / 256) as u32;
 
-            for lay in &self.layers {
+            for (li, lay) in self.layers.iter().enumerate() {
                 self.l("nv_rmsnorm", (np as u32, 1), 256, s, &mut args![d_x.ptr, lay.att_norm, d_h.ptr, vd_i, eps])?;
                 self.linear(tc, lay.wq, d_h.ptr, d_q.ptr, VD, VD, np, chunk_m, skp, s)?;
                 self.linear(tc, lay.wk, d_h.ptr, d_k.ptr, VD, VD, np, chunk_m, skp, s)?;
                 self.linear(tc, lay.wv, d_h.ptr, d_v.ptr, VD, VD, np, chunk_m, skp, s)?;
-                if plain {
+                if plain && self.plain_tab.get() {
+                    self.l("nv_rope_tab", (np as u32, 1), 256, s, &mut args![d_q.ptr, d_k.ptr, d_ty.ptr, d_tx.ptr, wp_i])?;
+                    self.l("nv_vit_attn", (((np + 7) / 8) as u32, 16), 256, s, &mut args![d_q.ptr, d_k.ptr, d_v.ptr, d_o.ptr, np_i])?;
+                } else if plain {
                     self.l("nv_rope_2d", (np as u32, 16), 64, s, &mut args![d_q.ptr, d_k.ptr, wp_i, theta])?;
                     self.l("nv_vit_attn", (((np + 7) / 8) as u32, 16), 256, s, &mut args![d_q.ptr, d_k.ptr, d_v.ptr, d_o.ptr, np_i])?;
                 } else {
                     self.l("nv_rope_tab", (np as u32, 1), 256, s, &mut args![d_q.ptr, d_k.ptr, d_ty.ptr, d_tx.ptr, wp_i])?;
                     self.l("nv_vt", ((npad / 64) as u32, 16), 256, s, &mut args![d_v.ptr, d_t.ptr, np_i, npad_i])?;
                     self.l("nv_attn", (np.div_ceil(128) as u32, 16), 256, s, &mut args![d_q.ptr, d_k.ptr, d_t.ptr, d_o.ptr, np_i, npad_i])?;
+                    if self.check.get() {
+                        s.sync()?;
+                        let n = np * VD;
+                        let (q, k, v, new) = (d_q.download::<u16>(n)?, d_k.download::<u16>(n)?, d_v.download::<u16>(n)?, d_o.download::<u16>(n)?);
+                        let d_c = DBuf::new(n * 2)?;
+                        self.l("nv_vit_attn", (((np + 7) / 8) as u32, 16), 256, s, &mut args![d_q.ptr, d_k.ptr, d_v.ptr, d_c.ptr, np_i])?;
+                        s.sync()?;
+                        println!("   layer {li:2}: {}", attn_errors(np, &q, &k, &v, &d_c.download::<u16>(n)?, &new));
+                    }
                 }
                 self.linear(tc, lay.wo, d_o.ptr, d_h.ptr, VD, VD, np, chunk_m, skp, s)?;
                 self.l("nv_add_inplace", (g_vd, 1), 256, s, &mut args![d_x.ptr, d_h.ptr, tot_vd])?;
@@ -274,6 +290,24 @@ sys.stdout.buffer.write(arr.tobytes())
     Ok(ImageInput { hash, hp, wp, rgb_f32 })
 }
 
+/// Relative error of the old and the new attention against a double-precision one, on 96 (patch, head) pairs.
+fn attn_errors(np: usize, q: &[u16], k: &[u16], v: &[u16], old: &[u16], new: &[u16]) -> String {
+    let f = |x: &[u16], p: usize, h: usize, d: usize| crate::fp::bf16_to_f32(x[p * VD + h * 128 + d]) as f64;
+    let (mut eo, mut en) = (vec![], vec![]);
+    for i in 0..96 {
+        let (p, h) = ((i * 7919 + 13) % np, i % 16);
+        let l: Vec<f64> = (0..np).map(|j| (0..128).map(|d| f(q, p, h, d) * f(k, j, h, d)).sum::<f64>() / 128f64.sqrt()).collect();
+        let m = l.iter().cloned().fold(f64::MIN, f64::max);
+        let (mut o, mut su) = (vec![0.0; 128], 0.0);
+        for j in 0..np { let w = (l[j] - m).exp(); su += w; for d in 0..128 { o[d] += w * f(v, j, h, d); } }
+        let nn = o.iter().map(|x| (x / su).powi(2)).sum::<f64>().sqrt();
+        let e = |x: &[u16]| (0..128).map(|d| (o[d] / su - f(x, p, h, d)).powi(2)).sum::<f64>().sqrt() / nn;
+        eo.push(e(old)); en.push(e(new));
+    }
+    let r = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.total_cmp(b)); format!("middle {:.5} worst {:.5}", v[48], v[95]) };
+    format!("error old {} | new {}", r(&mut eo), r(&mut en))
+}
+
 /// Test: encode pictures with the first version's attention and with the matrix-unit one; compare the results and the times.
 /// Loads only the picture weights (about 3 GiB).
 pub fn cli_bench(dir: &str, files: &[String]) -> R<()> {
@@ -290,27 +324,34 @@ pub fn cli_bench(dir: &str, files: &[String]) -> R<()> {
         let im = [preprocess_image(&std::fs::read(f)?)?];
         let t_read = t.elapsed().as_secs_f64();
         let mut res: Vec<Vec<u16>> = vec![];
-        for plain in [true, false] {
-            vis.plain.set(plain);
+        for (plain, tab) in [(true, false), (false, false), (true, true)] {
+            vis.plain.set(plain); vis.plain_tab.set(tab);
             let mut best = f64::MAX;
             let mut out = vec![];
-            for _ in 0..if plain { 1 } else { 3 } {
+            let mut prints = vec![];
+            for _ in 0..if plain && im[0].hp * im[0].wp > 4000 { 2 } else { 4 } {
                 let t = std::time::Instant::now();
                 let b = vis.encode_images(&im, &tc, mmax, skp.ptr, &s)?;
                 best = best.min(t.elapsed().as_secs_f64());
                 out = b.download::<u16>(b.bytes / 2)?;
+                prints.push(out.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3)) as u32);
             }
-            println!("{f}: {} patches, {}: {:.3} s (file reading {:.3} s)", im[0].hp * im[0].wp, if plain { "old" } else { "new" }, best, t_read);
+            println!("{f}: {} patches, {}: {:.3} s (file reading {:.3} s)", im[0].hp * im[0].wp, if tab { "old, other rounding" } else if plain { "old" } else { "new" }, best, t_read);
+            println!("   the same every time: {} {prints:08x?}", prints.iter().all(|x| *x == prints[0]));
             res.push(out);
         }
         let g = |x: &Vec<u16>, i: usize| crate::fp::bf16_to_f32(x[i]) as f64;
+        for (r1, what) in [(1, "new"), (2, "old with other rounding")] {
         let (mut worst, mut mean, n) = (1.0f64, 0.0f64, res[0].len() / D_LLM);
         for r in 0..n {
             let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
-            for i in r * D_LLM..(r + 1) * D_LLM { let (a, b) = (g(&res[0], i), g(&res[1], i)); ab += a * b; aa += a * a; bb += b * b; }
+            for i in r * D_LLM..(r + 1) * D_LLM { let (a, b) = (g(&res[0], i), g(&res[r1], i)); ab += a * b; aa += a * a; bb += b * b; }
             let c = ab / (aa * bb).sqrt(); mean += c / n as f64; if !(c >= worst) { worst = c; }
         }
-        println!("   agreement old v new over {n} picture tokens: mean {mean:.6}, worst {worst:.6}");
+        println!("   agreement old v {what} over {n} picture tokens: mean {mean:.6}, worst {worst:.6}");
+        }
+        vis.plain.set(false); vis.plain_tab.set(false);
+        if std::env::var("CHECK").is_ok() { vis.check.set(true); vis.encode_images(&im, &tc, mmax, skp.ptr, &s)?; vis.check.set(false); }
         *vis.times.borrow_mut() = Some(HashMap::new());
         vis.encode_images(&im, &tc, mmax, skp.ptr, &s)?;
         let mut l: Vec<_> = vis.times.borrow_mut().take().unwrap().into_iter().collect();

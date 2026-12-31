@@ -20,6 +20,7 @@ __device__ __forceinline__ float siluf(float x) { return x / (1.0f + expf(-x)); 
 // 1. Pack [3, H, W] normalized FP32 image into [hp * wp, 588] BF16 patches (row = py*wp + px, elem = c*196 + dy*14 + dx).
 // grid (hp * wp, 1), block 256.
 extern "C" __global__ void nv_im2patch(const float* __restrict__ img, bf16* __restrict__ patches, int hp, int wp) {
+    PDL_ENTRY
     const int p = blockIdx.x;
     const int py = p / wp, px = p % wp;
     const int H = hp * PATCH, W = wp * PATCH;
@@ -40,6 +41,7 @@ extern "C" __global__ void nv_im2patch(const float* __restrict__ img, bf16* __re
 extern "C" __global__ void __launch_bounds__(256) nv_patch_conv(
     const bf16* __restrict__ W, const bf16* __restrict__ P, bf16* __restrict__ Out, int Np
 ) {
+    PDL_ENTRY
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int n = blockIdx.x * 8 + warp;
     const int r0 = blockIdx.y * 8;
@@ -92,6 +94,7 @@ extern "C" __global__ void __launch_bounds__(256) nv_patch_conv(
 
 // 3. RMSNorm: Y[row] = bf16(X[row] * rsqrt(mean(X^2) + eps) * W). grid (N, 1), block 256.
 extern "C" __global__ void nv_rmsnorm(const bf16* __restrict__ X, const bf16* __restrict__ W, bf16* __restrict__ Y, int D, float eps) {
+    PDL_ENTRY
     __shared__ float wpart[8];
     const bf16* x = X + (size_t)blockIdx.x * D;
     bf16* y = Y + (size_t)blockIdx.x * D;
@@ -111,6 +114,7 @@ extern "C" __global__ void nv_rmsnorm(const bf16* __restrict__ X, const bf16* __
 // Matches mistral_inference/rope.py: precompute_freqs_cis_2d(dim=128, theta=10000.0).
 // grid (Np, 16), block 64 (1 thread per complex pair k = 0..63).
 extern "C" __global__ void nv_rope_2d(bf16* __restrict__ Q, bf16* __restrict__ K, int wp, float theta) {
+    PDL_ENTRY
     const int p = blockIdx.x, h = blockIdx.y, k = threadIdx.x;
     const int py = p / wp, px = p % wp;
     float angle;
@@ -140,6 +144,7 @@ extern "C" __global__ void nv_rope_2d(bf16* __restrict__ Q, bf16* __restrict__ K
 extern "C" __global__ void __launch_bounds__(256) nv_vit_attn(
     const bf16* __restrict__ Q, const bf16* __restrict__ K, const bf16* __restrict__ V, bf16* __restrict__ O, int Np
 ) {
+    PDL_ENTRY
     __shared__ bf16 sk[32][128];
     __shared__ bf16 sv[32][128];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -214,6 +219,7 @@ extern "C" __global__ void __launch_bounds__(256) nv_vit_attn(
 // values travel to shared memory while the current ones are worked on.
 // nv_rope_tab: the 2D rotary turn from tables of (cos, sin): ty [hp][32], tx [wp][32].   grid (Np, 1), block 256
 extern "C" __global__ void nv_rope_tab(bf16* __restrict__ Q, bf16* __restrict__ K, const float2* __restrict__ ty, const float2* __restrict__ tx, int wp) {
+    PDL_ENTRY
     const int p = blockIdx.x, py = p / wp, px = p % wp;
     for (int i = threadIdx.x; i < VD / 2; i += 256) {
         const int k = i & 63;
@@ -227,6 +233,7 @@ extern "C" __global__ void nv_rope_tab(bf16* __restrict__ Q, bf16* __restrict__ 
 }
 // nv_vt: values [Np][16][128] -> [16][128][Npad], keys past Np are zero.   grid (Npad / 64, 16), block 256
 extern "C" __global__ void nv_vt(const bf16* __restrict__ V, bf16* __restrict__ T, int Np, int Npad) {
+    PDL_ENTRY
     __shared__ __align__(16) bf16 s[64][128 + 2];
     const int k0 = blockIdx.x * 64, h = blockIdx.y, tid = threadIdx.x;
     for (int i = tid; i < 64 * 32; i += 256) {         // 8 bytes each
@@ -247,6 +254,7 @@ __device__ __forceinline__ uint32_t va_l(const void* p) { return *reinterpret_ca
 __device__ __forceinline__ uint32_t va_p(float a, float b) { const __nv_bfloat162 v = __floats2bfloat162_rn(a, b); return *reinterpret_cast<const uint32_t*>(&v); }
 // grid (ceil(Np / 128), 16), block 256, dynamic shared memory VA_SMEM
 extern "C" __global__ void __launch_bounds__(256) nv_attn(const bf16* __restrict__ Q, const bf16* __restrict__ K, const bf16* __restrict__ T, bf16* __restrict__ O, int Np, int Npad) {
+    PDL_ENTRY
     extern __shared__ __align__(16) uint8_t sm[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, h = blockIdx.y;
     const int q0 = blockIdx.x * 128, nt = Npad >> 6;
@@ -341,16 +349,19 @@ extern "C" __global__ void __launch_bounds__(256) nv_attn(const bf16* __restrict
 
 // 6. Elementwise helpers: residual add, SwiGLU, GELU(tanh), and exact 2x2 F.unfold patch merger!
 extern "C" __global__ void nv_add_inplace(bf16* __restrict__ X, const bf16* __restrict__ Y, size_t n) {
+    PDL_ENTRY
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) X[i] = F2B(B2F(X[i]) + B2F(Y[i]));
 }
 
 extern "C" __global__ void nv_swiglu(bf16* __restrict__ G, const bf16* __restrict__ U, size_t n) {
+    PDL_ENTRY
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) G[i] = F2B(siluf(B2F(G[i])) * B2F(U[i]));
 }
 
 extern "C" __global__ void nv_gelu_tanh(bf16* __restrict__ X, size_t n) {
+    PDL_ENTRY
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float x = B2F(X[i]);
@@ -363,6 +374,7 @@ extern "C" __global__ void nv_gelu_tanh(bf16* __restrict__ X, size_t n) {
 // Out[by*wm + bx, c*4 + dy*2 + dx] = X[(2*by + dy)*wp + (2*bx + dx), c].
 // grid (hm * wm, 1), block 256.
 extern "C" __global__ void nv_patch_unfold_2x2(const bf16* __restrict__ X, bf16* __restrict__ Out, int hp, int wp) {
+    PDL_ENTRY
     const int wm = wp >> 1;
     const int m = blockIdx.x;
     const int by = m / wm, bx = m % wm;
