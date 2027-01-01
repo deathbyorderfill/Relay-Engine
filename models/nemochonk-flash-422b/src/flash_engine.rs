@@ -309,17 +309,19 @@ mod client_gone_tests {
         let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         (c, l.accept().unwrap().0)
     }
-    fn req(client: TcpStream) -> GenRequest {
+    fn req(client: TcpStream, eof_is_disconnect: bool) -> GenRequest {
         let mut r = GenRequest { prompt: vec![1, 2, 3], max_tokens: 4, temperature: 0.0, stop_ids: vec![], top_p: 1.0, top_k: 0, seed: None, min_p: 0.0,
                      think_end: None, salt: 0, images: vec![], client: None, must: None };
-        r.watch_client(&client, false);
+        r.watch_client(&client, eof_is_disconnect);
         r
     }
     /// A stand-in for the GPU thread: "reads the prompt" for `ms` unless cancelled, then sends one token.
-    fn engine(ms: u64) -> (FlashEngine, Receiver<bool>) {
+    fn engine(ms: u64) -> (FlashEngine, Receiver<bool>, Receiver<()>) {
         let (tx, rx) = channel::<Job>();
         let (seen_tx, seen_rx) = channel();
+        let (started_tx, started_rx) = channel();
         std::thread::spawn(move || while let Ok(j) = rx.recv() {
+            let _ = started_tx.send(());
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_millis(ms) && !j.cancel.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(10)); }
             let c = j.cancel.load(Ordering::Relaxed);
@@ -327,12 +329,12 @@ mod client_gone_tests {
             if !c { let _ = j.out.send(Ev::Tok(7)); }
             let _ = j.out.send(Ev::Done(GenStats::default()));
         });
-        (FlashEngine { tx: Mutex::new(tx), telemetry: None, worker: WorkerState::new(), context: 262144 }, seen_rx)
+        (FlashEngine { tx: Mutex::new(tx), telemetry: None, worker: WorkerState::new(), context: 262144 }, seen_rx, started_rx)
     }
 
     #[test]
     fn flash_worker_liveness_and_metadata_need_no_gpu() {
-        let (engine, _) = engine(1);
+        let (engine, _, _) = engine(1);
         assert_eq!(engine.worker_running(), Some(false));
         let guard = engine.worker.started();
         assert_eq!(engine.worker_running(), Some(true));
@@ -348,8 +350,8 @@ mod client_gone_tests {
     fn a_client_reset_during_prefill_stops_it() {
         let (mut c, s) = pair();
         let mut s2 = s.try_clone().unwrap(); s2.write_all(b"unread").unwrap(); std::thread::sleep(Duration::from_millis(50));  // unread data turns the close into a reset
-        let (e, seen) = engine(10_000);
-        let r = req(s);
+        let (e, seen, _) = engine(10_000);
+        let r = req(s, false);
         let t0 = Instant::now();
         let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = c.flush(); drop(c); });
         e.generate(&r, &mut |_| panic!("no token expected")).unwrap();
@@ -359,10 +361,24 @@ mod client_gone_tests {
     }
 
     #[test]
+    fn default_graceful_close_during_prefill_stops_it() {
+        let (client, server) = pair();
+        let (engine, seen, started) = engine(10_000);
+        let r = req(server, !crate::mistral::serve::half_close_enabled(None));
+        let generation = std::thread::spawn(move || {
+            engine.generate(&r, &mut |_| panic!("no token expected")).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(client);
+        assert!(seen.recv_timeout(Duration::from_secs(3)).unwrap());
+        generation.join().unwrap();
+    }
+
+    #[test]
     fn a_waiting_client_is_kept_and_its_socket_still_blocks() {
         let (mut c, s) = pair();
-        let (e, seen) = engine(1200);
-        let r = req(s.try_clone().unwrap());
+        let (e, seen, _) = engine(1200);
+        let r = req(s.try_clone().unwrap(), false);
         c.write_all(b"x").unwrap();                       // bytes waiting to be read are not a disconnect
         let mut got = vec![];
         e.generate(&r, &mut |t| { got.push(t); true }).unwrap();
