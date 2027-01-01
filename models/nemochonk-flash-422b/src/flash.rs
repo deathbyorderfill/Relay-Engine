@@ -1426,6 +1426,17 @@ impl NemoFlash {
         sys_split: Option<usize>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> R<(usize, usize)> {
+        self.prefill_cached_with_progress(slot, prompt, sys_split, cancel, None)
+    }
+
+    pub fn prefill_cached_with_progress(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        sys_split: Option<usize>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        mut progress: Option<&mut dyn FnMut(usize)>,
+    ) -> R<(usize, usize)> {
         let plen = prompt.len();
         let cached = self.restore_best_ck(slot, prompt)?;
         if cached == plen {
@@ -1447,6 +1458,7 @@ impl NemoFlash {
             let rows: Vec<Row> = (pos..end).map(|p| Row { slot, tok: prompt[p], pos: p }).collect();
             last_idx = rows.len() - 1;
             self.forward(&rows)?;
+            if let Some(report) = progress.as_mut() { report(end - pos); }
             if self.has_mtp() {
                 if pos > 0 {
                     self.mtp_catchup_one(slot, prompt[pos], pos - 1)?;

@@ -31,7 +31,7 @@ pub struct GenRequest { pub prompt: Vec<u32>, pub max_tokens: usize, pub tempera
                        pub images: Vec<ImageInput>,
                        /// The client's connection: an engine checks it while no tokens flow (queue, prefill) and drops the
                        /// request when the client has gone. None = nobody to watch.
-                       pub client: Option<std::sync::Arc<TcpStream>>,
+                       pub client: Option<Arc<ClientConnection>>,
                        /// The reply has to call a tool (`tool_choice`); engines pass every sampled token through it.
                        pub must: Option<MustCall> }
 /// Makes a reply call a tool. Thinking stays free; the token after it (or the first one, without thinking) becomes the
@@ -69,21 +69,86 @@ impl MustCall {
     }
 }
 impl GenRequest {
-    pub fn client_gone(&self) -> bool { self.client.as_deref().map_or(false, peer_gone) }
+    pub fn watch_client(&mut self, stream: &TcpStream, eof_is_disconnect: bool) {
+        self.client = stream.try_clone().ok().map(|stream| Arc::new(ClientConnection {
+            stream, eof_is_disconnect, gone: std::sync::atomic::AtomicBool::new(false),
+        }));
+    }
+    pub fn client_gone(&self) -> bool {
+        self.check_client(false)
+    }
+    /// Final accounting must not treat a newly observed TCP EOF as proof of cancellation.
+    pub fn client_cancelled(&self) -> bool {
+        self.check_client(true)
+    }
+    fn check_client(&self, confirmed_only: bool) -> bool {
+        self.client.as_ref().map_or(false, |c| {
+            if c.gone.load(Ordering::Relaxed) { return true; }
+            if peer_gone(&c.stream, c.eof_is_disconnect && !confirmed_only) {
+                c.gone.store(true, Ordering::Relaxed);
+                return true;
+            }
+            false
+        })
+    }
+}
+
+pub struct ClientConnection {
+    stream: TcpStream,
+    eof_is_disconnect: bool,
+    gone: std::sync::atomic::AtomicBool,
 }
 
 extern "C" { fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize; }
-/// Has the other side closed (or reset) this connection? Looks without waiting and without taking any data, and leaves the
-/// socket's blocking mode alone (it is shared with the thread that writes the reply).
-pub fn peer_gone(c: &TcpStream) -> bool {
+/// Check without waiting or changing the socket's blocking mode, which is shared with the response writer.
+fn peer_gone(c: &TcpStream, eof_is_disconnect: bool) -> bool {
     use std::os::fd::AsRawFd;
     const MSG_PEEK: i32 = 2;
     const MSG_DONTWAIT: i32 = 0x40;
     let mut b = [0u8; 1];
     match unsafe { recv(c.as_raw_fd(), b.as_mut_ptr(), 1, MSG_PEEK | MSG_DONTWAIT) } {
-        0 => true,
+        0 => eof_is_disconnect,
         n if n > 0 => false,
         _ => !matches!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+    }
+}
+
+/// Retain process-fatal panics for servers without worker-aware health.
+pub fn abort_on_panic() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        std::process::abort();
+    }));
+}
+
+#[cfg(test)]
+mod worker_panic_tests {
+    #[test]
+    fn server_panics_abort_process() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "RELAY_TEST_FATAL_WORKER_PANIC";
+        if let Ok(mode) = std::env::var(CHILD) {
+            #[repr(C)]
+            struct Limit { current: usize, maximum: usize }
+            extern "C" { fn setrlimit(resource: i32, limit: *const Limit) -> i32; }
+            let limit = Limit { current: 0, maximum: 0 };
+            assert_eq!(unsafe { setrlimit(4, &limit) }, 0);
+            super::abort_on_panic();
+            if mode == "worker" {
+                std::thread::spawn(|| panic!("worker panic")).join().unwrap();
+            } else {
+                panic!("server panic");
+            }
+            unreachable!();
+        }
+        for mode in ["worker", "server"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::worker_panic_tests::server_panics_abort_process"])
+                .env(CHILD, mode).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .status().unwrap();
+            assert_eq!(status.signal(), Some(6));
+        }
     }
 }
 /// Exact scoring result of a prompt: per prompt position i >= 1, log P(prompt[i] | prompt[..i]) with the argmax token and
@@ -97,6 +162,12 @@ pub trait Engine: Send + Sync {
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String>;
     /// tokens one sequence can hold (prompt and answer); None: the engine does not say
     fn context(&self) -> Option<usize> { None }
+    /// Native telemetry when the scheduler supplies it.
+    fn telemetry(&self) -> Option<&Arc<crate::telemetry::Telemetry>> { None }
+    /// Scheduler-thread liveness when supplied by the engine.
+    fn worker_running(&self) -> Option<bool> { None }
+    fn slots(&self) -> Option<usize> { None }
+    fn metrics_context(&self) -> Option<usize> { self.context() }
     /// Exact prompt log-probabilities (full-vocab log-softmax, full-precision head), then up to `max_tokens` generated
     /// tokens with their log-probabilities. Not every engine can do it.
     fn score(&self, _r: &GenRequest) -> Result<ScoreOut, String> { Err("prompt scoring is not supported by this engine".into()) }
@@ -183,8 +254,12 @@ pub(crate) fn read_req(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<R
 }
 
 pub(crate) fn respond(w: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
-    let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Internal Server Error" };
+    let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 503 => "Service Unavailable", _ => "Internal Server Error" };
     write!(w, "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len())?;
+    w.flush()
+}
+pub(crate) fn respond_metrics(w: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len())?;
     w.flush()
 }
 /// a prompt that cannot fit: the wording and the code that clients look for to shorten a conversation and try again

@@ -4,6 +4,7 @@
 use crate::cuda::DBuf;
 use crate::nemo::{Nemo, Row, SNAP, VOCAB};
 use crate::server::{Engine, GenRequest, GenStats};
+use crate::telemetry::{self, Telemetry, Ticket, WorkerState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -11,8 +12,8 @@ use std::time::Instant;
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 enum Ev { Tok(u32), Done(GenStats), Err(String) }
-struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool> }
-pub struct NemoEngine { tx: Mutex<Sender<Job>> }
+struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool>, ticket: Option<Ticket> }
+pub struct NemoEngine { tx: Mutex<Sender<Job>>, telemetry: Option<Arc<Telemetry>>, worker: Arc<WorkerState>, slots: usize, context: usize }
 
 fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
 
@@ -132,23 +133,31 @@ impl NemoEngine {
         let (tx, rx) = channel::<Job>();
         let (rtx, rrx) = channel::<Result<(), String>>();
         let dir = dir.to_string();
+        let (nslot, maxpos, mmax) = (env_usize("NEMO_SLOTS", 4), env_usize("NEMO_MAXPOS", 131072), env_usize("NEMO_MMAX", 8192));
+        let telemetry = telemetry::metrics_enabled().then(|| Telemetry::new(nslot, maxpos));
+        let worker_telemetry = telemetry.clone();
+        let worker = WorkerState::new();
+        let thread_worker = worker.clone();
         std::thread::spawn(move || {
-            let (nslot, maxpos, mmax) = (env_usize("NEMO_SLOTS", 4), env_usize("NEMO_MAXPOS", 131072), env_usize("NEMO_MMAX", 8192));
             let mut m = match Nemo::load(&dir, nslot, maxpos, mmax) { Ok(m) => m, Err(e) => { let _ = rtx.send(Err(e.to_string())); return; } };
+            let _worker = thread_worker.started();
             let _ = rtx.send(Ok(()));
-            if let Err(e) = run(&mut m, rx) { eprintln!("nemo: engine loop died: {e}"); std::process::exit(1); }
+            if let Err(e) = run(&mut m, rx, worker_telemetry.as_deref()) { eprintln!("nemo: engine loop died: {e}"); }
         });
         rrx.recv().map_err(|e| e.to_string())??;
-        Ok(NemoEngine { tx: Mutex::new(tx) })
+        Ok(NemoEngine { tx: Mutex::new(tx), telemetry, worker, slots: nslot, context: maxpos })
     }
 }
 
 impl Engine for NemoEngine {
-    fn context(&self) -> Option<usize> { Some(env_usize("NEMO_MAXPOS", 131072)) }
+    fn context(&self) -> Option<usize> { Some(self.context) }
+    fn telemetry(&self) -> Option<&Arc<Telemetry>> { self.telemetry.as_ref() }
+    fn worker_running(&self) -> Option<bool> { Some(self.worker.running()) }
+    fn slots(&self) -> Option<usize> { Some(self.slots) }
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
         let (otx, orx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone() }).map_err(|_| "engine stopped".to_string())?;
+        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone(), ticket: self.telemetry.as_ref().map(|t| t.enqueue()) }).map_err(|_| "engine stopped".to_string())?;
         let mut open = true;
         loop {
             match orx.recv_timeout(std::time::Duration::from_millis(250)) {
@@ -183,13 +192,15 @@ fn finish(s: Seq, hist: &mut [Hist]) {
 
 /// Send token `t` of sequence `s`; false when the sequence must end here (stop token or token budget).
 fn send(s: &mut Seq, t: u32) -> bool {
-    if s.t_first.is_none() { s.t_first = Some(Instant::now()); }
+    if s.t_first.is_none() { s.t_first = Some(Instant::now()); if let Some(ticket) = &mut s.job.ticket { ticket.first_token(); } }
+    let stop = s.job.r.stop_ids.contains(&t);
+    if !stop { if let Some(ticket) = &mut s.job.ticket { ticket.generated(); } }
     s.gen += 1;
     if dlog().is_some() { s.out.push(t); }
     if s.look.ctx.is_empty() { s.look.ctx = s.job.r.prompt.clone(); }
     s.look.ctx.push(t);
     let _ = s.job.out.send(Ev::Tok(t));
-    !(s.job.r.stop_ids.contains(&t) || s.gen >= s.job.r.max_tokens)
+    !(stop || s.gen >= s.job.r.max_tokens)
 }
 fn draw(s: &mut Seq, c: &[(u32, f32)]) -> u32 {
     let r = &mut s.job.r;
@@ -299,17 +310,24 @@ fn rtime(rows: usize, t: [f64; 5]) {
 
 fn common_prefix(a: &[u64], b: &[u64]) -> usize { a.iter().zip(b).take_while(|(x, y)| x == y).count() }
 
-fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
+fn run(mut m: &mut Nemo, rx: Receiver<Job>, telemetry: Option<&Telemetry>) -> R<()> {
     let nslot = m.slots.len();
     let mut hist: Vec<Hist> = (0..nslot).map(|_| Hist::default()).collect();
     let mut seqs: Vec<Seq> = vec![];
     let mut waiting: std::collections::VecDeque<Job> = Default::default();
     let mut clock = 0u64;
+    let mut last_publish = telemetry.map(|_| Instant::now());
     let mut prefill_turn = true;
     let shared_chunk = env_usize("NEMO_SHARED_CHUNK", 1024);
     // a save point at least this often while a prompt is read
     let gap = env_usize("NEMO_SAVE_GAP", 8192).max(1);
     loop {
+        if let (Some(t), Some(last)) = (telemetry, &mut last_publish) {
+            if last.elapsed() >= std::time::Duration::from_millis(250) {
+                t.publish_live(seqs.iter_mut().filter_map(|s| s.job.ticket.as_mut()));
+                *last = Instant::now();
+            }
+        }
         // intake
         loop {
             let j = if seqs.is_empty() && waiting.is_empty() { match rx.recv() { Ok(j) => j, Err(_) => return Ok(()) } }
@@ -330,7 +348,8 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
             let key = keys(p, &sizes);
             let saves: Vec<Vec<usize>> = m.slots.iter().map(|s| s.saves.iter().map(|x| x.len).collect()).collect();
             let Some(Place { to: si, from, n, cut }) = place(&hist, &saves, &key, j.r.salt) else { break };
-            let j = waiting.pop_front().unwrap();
+            let mut j = waiting.pop_front().unwrap();
+            if let Some(ticket) = &mut j.ticket { ticket.admit(); }
             let mut img_embs: Option<DBuf> = None;
             let mut img_pos: Vec<usize> = vec![];
             if !j.r.images.is_empty() {
@@ -407,6 +426,7 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
                 m.forward(&rows)?;
             }
             seqs[i].fed += n;
+            if let Some(ticket) = &mut seqs[i].job.ticket { ticket.prefill(n); }
             let done = seqs[i].fed == plen;
             // MTP cache for every position whose successor is a prompt token
             let nm = if done { n - 1 } else { n };
@@ -504,6 +524,37 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>) -> R<()> {
 #[cfg(test)]
 mod place_tests {
     use super::*;
+    #[test]
+    fn worker_liveness_and_metadata_need_no_gpu() {
+        let (tx, _rx) = channel();
+        let worker = WorkerState::new();
+        let engine = NemoEngine { tx: Mutex::new(tx), telemetry: None, worker: worker.clone(), slots: 3, context: 512 };
+        assert_eq!(engine.worker_running(), Some(false));
+        let guard = worker.started();
+        assert_eq!((engine.worker_running(), engine.slots(), engine.context()), (Some(true), Some(3), Some(512)));
+        assert!(engine.telemetry().is_none());
+        drop(guard);
+        assert_eq!(engine.worker_running(), Some(false));
+    }
+    #[test]
+    fn live_output_excludes_unemitted_drafts_and_stop_tokens() {
+        let telemetry = Telemetry::new(1, 100);
+        let mut ticket = telemetry.enqueue(); ticket.admit();
+        let (out, _rx) = channel();
+        let request = GenRequest { prompt: vec![1, 2], max_tokens: 10, temperature: 0.0, stop_ids: vec![9],
+            top_p: 1.0, top_k: 0, seed: None, min_p: 0.0, think_end: None, salt: 0, images: vec![], client: None, must: None };
+        let job = Job { r: request, out, cancel: Arc::new(AtomicBool::new(false)), ticket: Some(ticket) };
+        let mut seq = Seq { job, t0: Instant::now(), slot: 0, fed: 2, gen: 0, rng: Rng(1), t_first: None, cached: 1,
+            next: None, drafts: vec![3, 4], dprob: vec![], out: vec![], used_id: 0, look: Lookup::default(),
+            key: vec![], cut: 0, at_ck: false, rounds: 0, drafted: 2, accepted: 0, img_embs: None, img_pos: vec![] };
+        assert!(send(&mut seq, 3));
+        assert!(!send(&mut seq, 9));
+        assert!(telemetry.render().contains("relay_requests_decoding 1\n"));
+        drop(seq);
+        let text = telemetry.render();
+        assert!(text.contains("relay_live_generation_tokens_total 1\n"));
+        assert!(text.contains("relay_requests_decoding 0\n"));
+    }
     fn h(key: std::ops::Range<u64>, busy: bool, used: u64) -> Hist { Hist { key: key.collect(), busy, salt: 0, used } }
     fn k(shared: u64, own: u64, n: u64) -> Vec<u64> { (0..shared).chain((0..n).map(|x| 1_000_000 * own + x)).collect() }
     #[test]

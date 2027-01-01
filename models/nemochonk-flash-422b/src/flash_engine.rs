@@ -1,14 +1,15 @@
 //! OpenAI-compatible serving engine for NemoChonk Flash 422B-A24B NVFP2+NVFP4 with built-in MTP speculative decoding.
 use crate::flash::{NemoFlash, Row, VOCAB};
 use crate::server::{Engine, GenRequest, GenStats};
+use crate::telemetry::{self, Telemetry, Ticket, WorkerState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 enum Ev { Tok(u32), Done(GenStats), Err(String) }
-struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool> }
-pub struct FlashEngine { tx: Mutex<Sender<Job>> }
+struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool>, ticket: Option<Ticket> }
+pub struct FlashEngine { tx: Mutex<Sender<Job>>, telemetry: Option<Arc<Telemetry>>, worker: Arc<WorkerState>, context: usize }
 
 fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
 
@@ -98,27 +99,35 @@ impl FlashEngine {
         let (tx, rx) = channel::<Job>();
         let (rtx, rrx) = channel::<Result<(), String>>();
         let dir = dir.to_string();
+        let maxpos = env_usize("FLASH_MAXPOS", 262144);
+        let mmax = env_usize("FLASH_MMAX", 256);
+        let telemetry = telemetry::metrics_enabled().then(|| Telemetry::new(1, maxpos));
+        let worker = WorkerState::new();
+        let thread_worker = worker.clone();
         std::thread::spawn(move || {
-            let maxpos = env_usize("FLASH_MAXPOS", 262144);
-            let mmax = env_usize("FLASH_MMAX", 256);
             let inst_id = crate::mistral::tok::Tekken::load(&dir).ok().map(|t| t.ctl.inst);
             let m = match NemoFlash::load(&dir, 1, maxpos, mmax) {
                 Ok(m) => m,
                 Err(e) => { let _ = rtx.send(Err(e.to_string())); return; }
             };
+            let _worker = thread_worker.started();
             let _ = rtx.send(Ok(()));
             run(m, rx, inst_id);
         });
         rrx.recv().map_err(|e| e.to_string())??;
-        Ok(FlashEngine { tx: Mutex::new(tx) })
+        Ok(FlashEngine { tx: Mutex::new(tx), telemetry, worker, context: maxpos })
     }
 }
 
 impl Engine for FlashEngine {
+    fn telemetry(&self) -> Option<&Arc<Telemetry>> { self.telemetry.as_ref() }
+    fn worker_running(&self) -> Option<bool> { Some(self.worker.running()) }
+    fn slots(&self) -> Option<usize> { Some(1) }
+    fn metrics_context(&self) -> Option<usize> { Some(self.context) }
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
         let (otx, orx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone() }).map_err(|_| "engine stopped".to_string())?;
+        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone(), ticket: self.telemetry.as_ref().map(|t| t.enqueue()) }).map_err(|_| "engine stopped".to_string())?;
         let mut open = true;
         loop {
             match orx.recv_timeout(std::time::Duration::from_millis(250)) {
@@ -134,7 +143,7 @@ impl Engine for FlashEngine {
 }
 
 fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
-    while let Ok(job) = rx.recv() {
+    while let Ok(mut job) = rx.recv() {
         // The client left while this waited its turn: skip it before it touches the prefix cache.
         if job.cancel.load(Ordering::Relaxed) || job.r.client_gone() {
             eprintln!("flash-req: prompt={} dropped: the client left while it was queued", job.r.prompt.len());
@@ -146,11 +155,21 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             let _ = job.out.send(Ev::Err(format!("prompt length {} out of range (maxpos={})", r.prompt.len(), m.maxpos)));
             continue;
         }
+        if let Some(ticket) = &mut job.ticket { ticket.admit(); }
+        let mut last_publish = job.ticket.as_ref().map(|_| Instant::now());
         // Detect system-prompt + tools prefix boundary (right after first [INST]) so new chats reuse it!
         let sys_split = inst_id.and_then(|iid| {
             r.prompt.iter().position(|&t| t == iid).and_then(|p| if p >= 128 && p + 1 < r.prompt.len() { Some(p + 1) } else { None })
         });
-        let (last_idx, cached) = match m.prefill_cached_cancel(0, &r.prompt, sys_split, Some(&job.cancel)) {
+        let prefill = if let Some(ticket) = &mut job.ticket {
+            m.prefill_cached_with_progress(0, &r.prompt, sys_split, Some(&job.cancel), Some(&mut |n| {
+                ticket.prefill(n);
+                if let Some(last) = &mut last_publish {
+                    if last.elapsed() >= std::time::Duration::from_millis(250) { ticket.publish(); *last = Instant::now(); }
+                }
+            }))
+        } else { m.prefill_cached_cancel(0, &r.prompt, sys_split, Some(&job.cancel)) };
+        let (last_idx, cached) = match prefill {
             Ok(x) => x,
             Err(e) => { let _ = job.out.send(Ev::Err(e.to_string())); continue; }
         };
@@ -171,6 +190,10 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
         let mut rounds = 0u64;
         let mut drafted = 0u64;
         let mut accepted = 0u64;
+        if let Some(ticket) = &mut job.ticket {
+            ticket.first_token();
+            if !r.stop_ids.contains(&next_tok) { ticket.generated(); }
+        }
         let _ = job.out.send(Ev::Tok(next_tok));
 
         let mut history = r.prompt.clone();
@@ -208,6 +231,7 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             let mut stop = false;
             loop {
                 let t = match &mut must { Some(q) => q.pass(preds[acc - 1]), None => preds[acc - 1] };
+                if !r.stop_ids.contains(&t) { if let Some(ticket) = &mut job.ticket { ticket.generated(); } }
                 let _ = job.out.send(Ev::Tok(t));
                 history.push(t);
                 gen += 1;
@@ -221,6 +245,9 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             }
             last_base = base;
             last_acc = acc;
+            if let (Some(ticket), Some(last)) = (&mut job.ticket, &mut last_publish) {
+                if last.elapsed() >= std::time::Duration::from_millis(250) { ticket.publish(); *last = Instant::now(); }
+            }
             if stop || job.cancel.load(Ordering::Relaxed) || m.slots[0].len + 2 >= m.maxpos { break; }
             if m.has_mtp() || m.ngram_on {
                 let mut mrows = Vec::with_capacity(acc);
@@ -282,15 +309,19 @@ mod client_gone_tests {
         let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         (c, l.accept().unwrap().0)
     }
-    fn req(client: TcpStream) -> GenRequest {
-        GenRequest { prompt: vec![1, 2, 3], max_tokens: 4, temperature: 0.0, stop_ids: vec![], top_p: 1.0, top_k: 0, seed: None, min_p: 0.0,
-                     think_end: None, salt: 0, images: vec![], client: Some(Arc::new(client)), must: None }
+    fn req(client: TcpStream, eof_is_disconnect: bool) -> GenRequest {
+        let mut r = GenRequest { prompt: vec![1, 2, 3], max_tokens: 4, temperature: 0.0, stop_ids: vec![], top_p: 1.0, top_k: 0, seed: None, min_p: 0.0,
+                     think_end: None, salt: 0, images: vec![], client: None, must: None };
+        r.watch_client(&client, eof_is_disconnect);
+        r
     }
     /// A stand-in for the GPU thread: "reads the prompt" for `ms` unless cancelled, then sends one token.
-    fn engine(ms: u64) -> (FlashEngine, Receiver<bool>) {
+    fn engine(ms: u64) -> (FlashEngine, Receiver<bool>, Receiver<()>) {
         let (tx, rx) = channel::<Job>();
         let (seen_tx, seen_rx) = channel();
+        let (started_tx, started_rx) = channel();
         std::thread::spawn(move || while let Ok(j) = rx.recv() {
+            let _ = started_tx.send(());
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_millis(ms) && !j.cancel.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(10)); }
             let c = j.cancel.load(Ordering::Relaxed);
@@ -298,30 +329,56 @@ mod client_gone_tests {
             if !c { let _ = j.out.send(Ev::Tok(7)); }
             let _ = j.out.send(Ev::Done(GenStats::default()));
         });
-        (FlashEngine { tx: Mutex::new(tx) }, seen_rx)
+        (FlashEngine { tx: Mutex::new(tx), telemetry: None, worker: WorkerState::new(), context: 262144 }, seen_rx, started_rx)
     }
 
     #[test]
-    fn a_client_that_leaves_during_prefill_stops_it() {
-        for reset in [false, true] {
-            let (mut c, s) = pair();
-            if reset { let mut s2 = s.try_clone().unwrap(); s2.write_all(b"unread").unwrap(); std::thread::sleep(Duration::from_millis(50)); }  // unread data turns the close into a reset
-            let (e, seen) = engine(10_000);
-            let r = req(s);
-            let t0 = Instant::now();
-            let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = c.flush(); drop(c); });
-            e.generate(&r, &mut |_| panic!("no token expected")).unwrap();
-            h.join().unwrap();
-            assert!(seen.recv().unwrap());
-            assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
-        }
+    fn flash_worker_liveness_and_metadata_need_no_gpu() {
+        let (engine, _, _) = engine(1);
+        assert_eq!(engine.worker_running(), Some(false));
+        let guard = engine.worker.started();
+        assert_eq!(engine.worker_running(), Some(true));
+        assert_eq!(engine.slots(), Some(1));
+        assert_eq!(engine.context(), None);
+        assert_eq!(engine.metrics_context(), Some(262144));
+        assert!(engine.telemetry().is_none());
+        drop(guard);
+        assert_eq!(engine.worker_running(), Some(false));
+    }
+
+    #[test]
+    fn a_client_reset_during_prefill_stops_it() {
+        let (mut c, s) = pair();
+        let mut s2 = s.try_clone().unwrap(); s2.write_all(b"unread").unwrap(); std::thread::sleep(Duration::from_millis(50));  // unread data turns the close into a reset
+        let (e, seen, _) = engine(10_000);
+        let r = req(s, false);
+        let t0 = Instant::now();
+        let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = c.flush(); drop(c); });
+        e.generate(&r, &mut |_| panic!("no token expected")).unwrap();
+        h.join().unwrap();
+        assert!(seen.recv().unwrap());
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn default_graceful_close_during_prefill_stops_it() {
+        let (client, server) = pair();
+        let (engine, seen, started) = engine(10_000);
+        let r = req(server, !crate::mistral::serve::half_close_enabled(None));
+        let generation = std::thread::spawn(move || {
+            engine.generate(&r, &mut |_| panic!("no token expected")).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(client);
+        assert!(seen.recv_timeout(Duration::from_secs(3)).unwrap());
+        generation.join().unwrap();
     }
 
     #[test]
     fn a_waiting_client_is_kept_and_its_socket_still_blocks() {
         let (mut c, s) = pair();
-        let (e, seen) = engine(1200);
-        let r = req(s.try_clone().unwrap());
+        let (e, seen, _) = engine(1200);
+        let r = req(s.try_clone().unwrap(), false);
         c.write_all(b"x").unwrap();                       // bytes waiting to be read are not a disconnect
         let mut got = vec![];
         e.generate(&r, &mut |t| { got.push(t); true }).unwrap();

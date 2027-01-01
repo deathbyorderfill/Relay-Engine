@@ -148,7 +148,7 @@ impl Server {
 
     fn chat(&self, w: &mut TcpStream, body: &Json) -> std::io::Result<()> {
         let g = match render(body, &today()).and_then(|t| self.gen_request(body, self.tok.encode(&t), DEFAULT_MAX_TOKENS)) {
-            Ok(mut g) => { g.client = w.try_clone().ok().map(Arc::new); g }
+            Ok(mut g) => { g.watch_client(w, true); g }
             Err(e) => return respond(w, 400, &err_body(&e)),
         };
         let stream = flag(body, "stream");
@@ -220,7 +220,7 @@ impl Server {
             Ok(g) => g,
             Err(e) => return respond(w, 400, &err_body(&e)),
         };
-        g.client = w.try_clone().ok().map(Arc::new);
+        g.watch_client(w, true);
         let stream = flag(body, "stream");
         let show_special = body.get("skip_special_tokens").and_then(|x| x.as_bool()) == Some(false);
         let stops: Vec<String> = match body.get("stop") {

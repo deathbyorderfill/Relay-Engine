@@ -28,6 +28,7 @@ mod json;
 #[path = "../../models/nemochonk-flash-422b/src/flash_engine.rs"] mod flash_engine;
 mod safetensors;
 mod server;
+mod telemetry;
 mod tc;
 mod tok;
 #[path = "../../models/qwen4-35b-a3b/src/tools.rs"] mod tools;
@@ -180,6 +181,7 @@ fn serve_echo(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn serve(addr: &str, name: &str, view: &str) -> Result<(), Box<dyn std::error::Error>> {
+    server::abort_on_panic();
     let t_boot = std::time::Instant::now();
     let tok = std::sync::Arc::new(tok::Tokenizer::load_from_dir(view)?);
     let eos = vec![tok.id("<|im_end|>").unwrap(), tok.id("<|endoftext|>").unwrap()];
@@ -277,17 +279,18 @@ fn nemo_serve(args: &[String], trellis: bool) -> Result<(), Box<dyn std::error::
     }
     let dir = *pos.first().ok_or("nemo-serve: missing <model dir>")?;
     let addr = pos.get(1).copied().unwrap_or("127.0.0.1:30001");
+    let aliases = mistral::serve::model_aliases("nemochonk-nano", &std::env::var("RELAY_MODEL_ALIASES").unwrap_or_default());
     // fail before loading 56 GiB of weights if another server already holds the port
     drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another nemo-serve running?"))?);
     if trellis {
         trellis_dirs(dir)?;
         let engine = nano_trellis::nemo_engine::NemoEngine::start(dir)?;
         eprintln!("nemo-trellis: serving on http://{addr}");
-        return mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano");
+        return mistral::serve::serve_with_aliases(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano", aliases);
     }
     let engine = nemo_engine::NemoEngine::start(dir)?;
     eprintln!("nemo: serving on http://{addr}");
-    mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano")
+    mistral::serve::serve_with_aliases(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano", aliases)
 }
 
 /// flash-serve <model dir> [addr]: OpenAI-compatible API for NemoChonk Flash 422B NVFP2+NVFP4.
@@ -300,6 +303,7 @@ fn flash_serve(dir: &str, addr: &str) -> Result<(), Box<dyn std::error::Error>> 
 
 /// `glimmer-serve <model dir> [addr] [drafter dir | -]`
 fn glimmer_serve(dir: &str, addr: &str, draft: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    server::abort_on_panic();
     drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another server running?"))?);
     let d = draft.map(|s| s.to_string()).unwrap_or(format!("{}-assistant", dir.trim_end_matches('/')));
     let engine = glimmer_engine::GlimmerEngine::start(dir, (d != "-").then_some(d))?;

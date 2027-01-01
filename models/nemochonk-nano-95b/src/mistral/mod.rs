@@ -42,7 +42,8 @@ pub fn cli_test(a: &[String]) -> R<()> {
 pub fn cli_serve_echo(a: &[String]) -> R<()> {
     let dir = a.first().ok_or("usage: mistral-serve-echo <model dir> [addr]")?;
     let t = Arc::new(tok::Tekken::load(dir)?);
-    let srv = serve::Server { engine: Arc::new(serve::ScriptEngine { tok: t.clone() }), tok: t, model: "nemochonk-echo".into() };
+    let srv = serve::Server { engine: Arc::new(serve::ScriptEngine { tok: t.clone() }), tok: t, model: "nemochonk-echo".into(), aliases: vec![],
+        allow_half_close: serve::half_close_enabled(std::env::var("RELAY_ALLOW_TCP_HALF_CLOSE").ok().as_deref()) };
     Arc::new(srv).serve(a.get(1).map(|x| x.as_str()).unwrap_or("127.0.0.1:8092"))?;
     Ok(())
 }
