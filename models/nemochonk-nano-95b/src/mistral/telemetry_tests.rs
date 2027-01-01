@@ -2,6 +2,15 @@ use super::*;
 use crate::telemetry::{Telemetry, WorkerState};
 use std::io::{BufRead, Read};
 
+fn reset_on_drop(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Linger { on: i32, seconds: i32 }
+    extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, value: *const Linger, len: u32) -> i32; }
+    let linger = Linger { on: 1, seconds: 0 };
+    assert_eq!(unsafe { setsockopt(stream.as_raw_fd(), 1, 13, &linger, std::mem::size_of::<Linger>() as u32) }, 0);
+}
+
 struct FakeEngine { telemetry: Option<Arc<Telemetry>>, worker: Arc<WorkerState> }
 impl Engine for FakeEngine {
     fn telemetry(&self) -> Option<&Arc<Telemetry>> { self.telemetry.as_ref() }
@@ -141,16 +150,76 @@ fn metrics_off_returns_404_health_tracks_worker() {
 }
 
 #[test]
+fn half_closed_clients_receive_completions_and_get_credit() {
+    struct WaitingEngine {
+        telemetry: Arc<Telemetry>,
+        entered: std::sync::mpsc::Sender<()>,
+        proceed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Engine for WaitingEngine {
+        fn telemetry(&self) -> Option<&Arc<Telemetry>> { Some(&self.telemetry) }
+        fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
+            self.entered.send(()).unwrap();
+            self.proceed.lock().unwrap().recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if r.client_gone() { return Err("client left".into()); }
+            emit(116);
+            Ok(GenStats { cached: 1, ..Default::default() })
+        }
+    }
+    let telemetry = Telemetry::new(1, 512);
+    let (entered, observed) = std::sync::mpsc::channel();
+    let (proceed, ready) = std::sync::mpsc::channel();
+    let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
+        engine: Arc::new(WaitingEngine { telemetry: telemetry.clone(), entered, proceed: std::sync::Mutex::new(ready) }),
+        model: "test".into(), aliases: vec![] });
+    for path in ["/v1/completions", "/v1/chat/completions"] {
+        for stream in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = server.clone();
+            let worker = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                server.conn(socket).unwrap();
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let body = if path == "/v1/completions" {
+                format!(r#"{{"prompt":[116,117],"max_tokens":5,"stream":{stream}}}"#)
+            } else {
+                format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":5,"stream":{stream}}}"#)
+            };
+            write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            observed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            proceed.send(()).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            worker.join().unwrap();
+            assert!(response.contains("HTTP/1.1 200 OK"));
+            assert!(response.contains("\"usage\""));
+            if stream { assert!(response.contains("data: [DONE]")); }
+        }
+    }
+    let text = telemetry.render();
+    assert!(text.contains("relay_requests_completed_total 4\n"));
+    assert!(text.contains("relay_requests_cancelled_total 0\n"));
+    assert!(text.contains("relay_requests_failed_total 0\n"));
+}
+
+#[test]
 fn queued_and_running_disconnects_count_once_not_as_failures() {
     struct CancelEngine { telemetry: Arc<Telemetry>, entered: std::sync::mpsc::Sender<()> }
     impl Engine for CancelEngine {
         fn telemetry(&self) -> Option<&Arc<Telemetry>> { Some(&self.telemetry) }
         fn generate(&self, r: &GenRequest, _: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
             let mut ticket = self.telemetry.enqueue();
-            if r.max_tokens == 6 { ticket.admit(); }
+            if r.max_tokens != 7 { ticket.admit(); }
             self.entered.send(()).unwrap();
             for _ in 0..500 {
-                if r.client_gone() { return Err("client left".into()); }
+                if r.client_gone() {
+                    return if r.max_tokens == 9 { Ok(GenStats::default()) } else { Err("client left".into()) };
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err("timeout".into())
@@ -160,7 +229,7 @@ fn queued_and_running_disconnects_count_once_not_as_failures() {
     let (entered, observed) = std::sync::mpsc::channel();
     let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
         engine: Arc::new(CancelEngine { telemetry: telemetry.clone(), entered }), model: "test".into(), aliases: vec![] });
-    for (max, gauge) in [(7, "relay_requests_waiting 1\n"), (6, "relay_requests_running 1\n")] {
+    for (max, gauge) in [(7, "relay_requests_waiting 1\n"), (6, "relay_requests_running 1\n"), (9, "relay_requests_running 1\n")] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = server.clone();
@@ -173,12 +242,15 @@ fn queued_and_running_disconnects_count_once_not_as_failures() {
         write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         observed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(telemetry.render().contains(gauge));
+        reset_on_drop(&client);
         drop(client);
         worker.join().unwrap();
     }
     let text = telemetry.render();
-    assert!(text.contains("relay_requests_cancelled_total 2\n"));
+    assert!(text.contains("relay_requests_cancelled_total 3\n"));
     assert!(text.contains("relay_requests_cancelled_without_stats_total 2\n"));
+    assert!(text.contains("relay_stats_requests_total 1\n"));
+    assert!(text.contains("relay_requests_completed_total 0\n"));
     assert!(text.contains("relay_requests_failed_total 0\n"));
     assert!(text.contains("relay_requests_running 0\n"));
     assert!(text.contains("relay_requests_waiting 0\n"));

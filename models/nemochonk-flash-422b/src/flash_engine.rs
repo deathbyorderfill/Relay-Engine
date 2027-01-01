@@ -310,8 +310,10 @@ mod client_gone_tests {
         (c, l.accept().unwrap().0)
     }
     fn req(client: TcpStream) -> GenRequest {
-        GenRequest { prompt: vec![1, 2, 3], max_tokens: 4, temperature: 0.0, stop_ids: vec![], top_p: 1.0, top_k: 0, seed: None, min_p: 0.0,
-                     think_end: None, salt: 0, images: vec![], client: Some(Arc::new(client)), must: None }
+        let mut r = GenRequest { prompt: vec![1, 2, 3], max_tokens: 4, temperature: 0.0, stop_ids: vec![], top_p: 1.0, top_k: 0, seed: None, min_p: 0.0,
+                     think_end: None, salt: 0, images: vec![], client: None, must: None };
+        r.watch_client(&client, false);
+        r
     }
     /// A stand-in for the GPU thread: "reads the prompt" for `ms` unless cancelled, then sends one token.
     fn engine(ms: u64) -> (FlashEngine, Receiver<bool>) {
@@ -343,19 +345,17 @@ mod client_gone_tests {
     }
 
     #[test]
-    fn a_client_that_leaves_during_prefill_stops_it() {
-        for reset in [false, true] {
-            let (mut c, s) = pair();
-            if reset { let mut s2 = s.try_clone().unwrap(); s2.write_all(b"unread").unwrap(); std::thread::sleep(Duration::from_millis(50)); }  // unread data turns the close into a reset
-            let (e, seen) = engine(10_000);
-            let r = req(s);
-            let t0 = Instant::now();
-            let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = c.flush(); drop(c); });
-            e.generate(&r, &mut |_| panic!("no token expected")).unwrap();
-            h.join().unwrap();
-            assert!(seen.recv().unwrap());
-            assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
-        }
+    fn a_client_reset_during_prefill_stops_it() {
+        let (mut c, s) = pair();
+        let mut s2 = s.try_clone().unwrap(); s2.write_all(b"unread").unwrap(); std::thread::sleep(Duration::from_millis(50));  // unread data turns the close into a reset
+        let (e, seen) = engine(10_000);
+        let r = req(s);
+        let t0 = Instant::now();
+        let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = c.flush(); drop(c); });
+        e.generate(&r, &mut |_| panic!("no token expected")).unwrap();
+        h.join().unwrap();
+        assert!(seen.recv().unwrap());
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     }
 
     #[test]

@@ -181,6 +181,7 @@ fn serve_echo(addr: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn serve(addr: &str, name: &str, view: &str) -> Result<(), Box<dyn std::error::Error>> {
+    server::abort_on_panic();
     let t_boot = std::time::Instant::now();
     let tok = std::sync::Arc::new(tok::Tokenizer::load_from_dir(view)?);
     let eos = vec![tok.id("<|im_end|>").unwrap(), tok.id("<|endoftext|>").unwrap()];
@@ -302,6 +303,7 @@ fn flash_serve(dir: &str, addr: &str) -> Result<(), Box<dyn std::error::Error>> 
 
 /// `glimmer-serve <model dir> [addr] [drafter dir | -]`
 fn glimmer_serve(dir: &str, addr: &str, draft: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    server::abort_on_panic();
     drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another server running?"))?);
     let d = draft.map(|s| s.to_string()).unwrap_or(format!("{}-assistant", dir.trim_end_matches('/')));
     let engine = glimmer_engine::GlimmerEngine::start(dir, (d != "-").then_some(d))?;

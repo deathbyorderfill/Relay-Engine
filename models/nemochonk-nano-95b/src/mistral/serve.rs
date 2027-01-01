@@ -208,7 +208,7 @@ impl Server {
         let (g, open_think) = match chat::render(&self.tok, body).and_then(|p| {
             let mut g = self.gen_request(body, p.ids, DEFAULT_MAX_TOKENS)?;
             g.images = p.images;
-            g.client = w.try_clone().ok().map(Arc::new);
+            g.watch_client(w, false);
             g.must = self.must(body, p.open_think)?;
             Ok((g, p.open_think))
         }) {
@@ -243,43 +243,48 @@ impl Server {
             }
             n < g.max_tokens
         }) };
+        let returned_stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
+        let generated_ok = res.is_ok();
+        let cancelled = self.engine.telemetry().is_some() && (io_err.is_some() || g.client_gone());
+        let response = (|| {
+            if let Some(e) = io_err { return Err(e); }
+            let st = match res {
+                Ok(st) => st,
+                Err(e) if stream => { sse(w, &obj(vec![("error", obj(vec![("message", s(&e)), ("type", s("server_error"))]))]))?; return sse_end(w); }
+                Err(e) => return respond(w, if e.contains("limit") { 400 } else { 500 }, &err_body(&e)),
+            };
+            parser.finish(&mut evs);
+            // A reply cut by the length limit stays `length` even with calls in it: the last call's arguments may be incomplete.
+            if finish == "stop" && !parser.calls.is_empty() { finish = "tool_calls"; }
+            let usage = usage(g.prompt.len(), n, st.cached);
+            if stream {
+                for ev in evs { sse(w, &chunk(vec![choice(delta(ev), Json::Null)], vec![]))?; }
+                sse(w, &chunk(vec![choice(obj(vec![]), s(finish))], vec![("usage", usage.clone()), ("tensorfold", stats(&st))]))?;
+                if body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(false) { sse(w, &chunk(vec![], vec![("usage", usage)]))?; }
+                return sse_end(w);
+            }
+            let reasoning = if parser.reasoning.is_empty() { Json::Null } else { s(&parser.reasoning) };
+            let mut msg = vec![("role", s("assistant")),
+                               ("content", if parser.content.is_empty() && !parser.calls.is_empty() { Json::Null } else { s(&parser.content) }),
+                               ("reasoning", reasoning.clone()), ("reasoning_content", reasoning)];
+            if !parser.calls.is_empty() {
+                msg.push(("tool_calls", Json::Arr(parser.calls.iter().map(|c| obj(vec![("id", s(&c.id)), ("type", s("function")),
+                    ("function", obj(vec![("name", s(&c.name)), ("arguments", s(&c.args))]))])).collect())));
+            }
+            let mut ch0 = vec![("index", Json::Int(0)), ("message", obj(msg)), ("finish_reason", s(finish))];
+            if return_ids { ch0.push(("token_ids", id_list(&out_ids))); }
+            let mut resp = vec![("id", s(&id)), ("object", s("chat.completion")), ("created", created.clone()), ("model", s(&self.model)),
+                                ("choices", Json::Arr(vec![obj(ch0)])), ("usage", usage), ("tensorfold", stats(&st))];
+            if return_ids { resp.push(("prompt_token_ids", id_list(&g.prompt))); }
+            respond(w, 200, &obj(resp).dump())
+        })();
         if g.max_tokens != 0 {
             if let Some(t) = self.engine.telemetry() {
-                let stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
-                let outcome = if io_err.is_some() || g.client_gone() { Outcome::Cancelled } else if res.is_ok() { Outcome::Completed } else { Outcome::Failed };
-                t.record_result(g.prompt.len(), n, stats, outcome);
+                let outcome = if cancelled || response.is_err() { Outcome::Cancelled } else if generated_ok { Outcome::Completed } else { Outcome::Failed };
+                t.record_result(g.prompt.len(), n, returned_stats, outcome);
             }
         }
-        if let Some(e) = io_err { return Err(e); }
-        let st = match res {
-            Ok(st) => st,
-            Err(e) if stream => { let _ = sse(w, &obj(vec![("error", obj(vec![("message", s(&e)), ("type", s("server_error"))]))])); return sse_end(w); }
-            Err(e) => return respond(w, if e.contains("limit") { 400 } else { 500 }, &err_body(&e)),
-        };
-        parser.finish(&mut evs);
-        // A reply cut by the length limit stays `length` even with calls in it: the last call's arguments may be incomplete.
-        if finish == "stop" && !parser.calls.is_empty() { finish = "tool_calls"; }
-        let usage = usage(g.prompt.len(), n, st.cached);
-        if stream {
-            for ev in evs { sse(w, &chunk(vec![choice(delta(ev), Json::Null)], vec![]))?; }
-            sse(w, &chunk(vec![choice(obj(vec![]), s(finish))], vec![("usage", usage.clone()), ("tensorfold", stats(&st))]))?;
-            if body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(false) { sse(w, &chunk(vec![], vec![("usage", usage)]))?; }
-            return sse_end(w);
-        }
-        let reasoning = if parser.reasoning.is_empty() { Json::Null } else { s(&parser.reasoning) };
-        let mut msg = vec![("role", s("assistant")),
-                           ("content", if parser.content.is_empty() && !parser.calls.is_empty() { Json::Null } else { s(&parser.content) }),
-                           ("reasoning", reasoning.clone()), ("reasoning_content", reasoning)];
-        if !parser.calls.is_empty() {
-            msg.push(("tool_calls", Json::Arr(parser.calls.iter().map(|c| obj(vec![("id", s(&c.id)), ("type", s("function")),
-                ("function", obj(vec![("name", s(&c.name)), ("arguments", s(&c.args))]))])).collect())));
-        }
-        let mut ch0 = vec![("index", Json::Int(0)), ("message", obj(msg)), ("finish_reason", s(finish))];
-        if return_ids { ch0.push(("token_ids", id_list(&out_ids))); }
-        let mut resp = vec![("id", s(&id)), ("object", s("chat.completion")), ("created", created.clone()), ("model", s(&self.model)),
-                            ("choices", Json::Arr(vec![obj(ch0)])), ("usage", usage), ("tensorfold", stats(&st))];
-        if return_ids { resp.push(("prompt_token_ids", id_list(&g.prompt))); }
-        respond(w, 200, &obj(resp).dump())
+        response
     }
 
     /// Text completion of a raw prompt (see `prompt_ids`). Control tokens the model emits are left out of the text
@@ -293,7 +298,7 @@ impl Server {
             Err(e) => return respond(w, 400, &err_body(&e)),
         };
         if let Some(e) = too_long(g.prompt.len(), self.engine.context()) { return respond(w, 400, &e); }
-        g.client = w.try_clone().ok().map(Arc::new);
+        g.watch_client(w, false);
         let stream = flag(body, "stream");
         let show_special = body.get("skip_special_tokens").and_then(|x| x.as_bool()) == Some(false);
         let stops: Vec<String> = match body.get("stop") {
@@ -322,30 +327,35 @@ impl Server {
             if scan.hit { finish = "stop"; return false; }
             n < g.max_tokens
         }) };
+        let returned_stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
+        let generated_ok = res.is_ok();
+        let cancelled = self.engine.telemetry().is_some() && (io_err.is_some() || g.client_gone());
+        let response = (|| {
+            if let Some(e) = io_err { return Err(e); }
+            let st = match res {
+                Ok(st) => st,
+                Err(_) if scan.hit => GenStats::default(),     // a stop string cancels the request; an engine may then return no stats
+                Err(e) if stream => { sse(w, &obj(vec![("error", obj(vec![("message", s(&e)), ("type", s("server_error"))]))]))?; return sse_end(w); }
+                Err(e) => return respond(w, if e.contains("limit") { 400 } else { 500 }, &err_body(&e)),
+            };
+            let tail = if scan.hit { String::new() } else { scan.push(&det.flush()) + &scan.flush() };
+            if scan.hit { finish = "stop"; }
+            text += &tail;
+            let usage = usage(g.prompt.len(), n, st.cached);
+            if stream {
+                sse(w, &chunk(vec![choice(&tail, s(finish))], vec![("usage", usage.clone()), ("tensorfold", stats(&st))]))?;
+                if body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(false) { sse(w, &chunk(vec![], vec![("usage", usage)]))?; }
+                return sse_end(w);
+            }
+            respond(w, 200, &chunk(vec![choice(&text, s(finish))], vec![("usage", usage), ("tensorfold", stats(&st))]).dump())
+        })();
         if g.max_tokens != 0 {
             if let Some(t) = self.engine.telemetry() {
-                let stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
-                let outcome = if io_err.is_some() || g.client_gone() { Outcome::Cancelled } else if res.is_ok() { Outcome::Completed } else if scan.hit { Outcome::CompletedWithoutStats } else { Outcome::Failed };
-                t.record_result(g.prompt.len(), n, stats, outcome);
+                let outcome = if cancelled || response.is_err() { Outcome::Cancelled } else if generated_ok { Outcome::Completed } else if scan.hit { Outcome::CompletedWithoutStats } else { Outcome::Failed };
+                t.record_result(g.prompt.len(), n, returned_stats, outcome);
             }
         }
-        if let Some(e) = io_err { return Err(e); }
-        let st = match res {
-            Ok(st) => st,
-            Err(_) if scan.hit => GenStats::default(),     // a stop string cancels the request; an engine may then return no stats
-            Err(e) if stream => { let _ = sse(w, &obj(vec![("error", obj(vec![("message", s(&e)), ("type", s("server_error"))]))])); return sse_end(w); }
-            Err(e) => return respond(w, if e.contains("limit") { 400 } else { 500 }, &err_body(&e)),
-        };
-        let tail = if scan.hit { String::new() } else { scan.push(&det.flush()) + &scan.flush() };
-        if scan.hit { finish = "stop"; }
-        text += &tail;
-        let usage = usage(g.prompt.len(), n, st.cached);
-        if stream {
-            sse(w, &chunk(vec![choice(&tail, s(finish))], vec![("usage", usage.clone()), ("tensorfold", stats(&st))]))?;
-            if body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(false) { sse(w, &chunk(vec![], vec![("usage", usage)]))?; }
-            return sse_end(w);
-        }
-        respond(w, 200, &chunk(vec![choice(&text, s(finish))], vec![("usage", usage), ("tensorfold", stats(&st))]).dump())
+        response
     }
 }
 

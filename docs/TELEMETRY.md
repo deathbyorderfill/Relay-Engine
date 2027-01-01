@@ -15,6 +15,9 @@ reports `requests_running`, `requests_waiting`, `instance_id`, and
 or model correctness check. Neither endpoint runs inference or queries the GPU.
 Release builds use panic unwinding so the worker's liveness guard can mark a
 panicked thread stopped; a process-level abort or kill cannot serve health.
+The worker does not restart itself after a fatal error or panic. Configure a
+supervisor to restart the process when `/health` returns 503; supervising only
+process exit will not recover a stopped worker.
 
 | Metric | Meaning |
 | --- | --- |
@@ -48,8 +51,13 @@ disconnects and requests with `max_tokens: 0` are not. A stop-string
 completion that returns no engine statistics is excluded. Token counts follow
 the server's usage convention: stop IDs are excluded, hidden tokens count, and
 speculative drafts not emitted as output do not count. A completion is
-accounted once, regardless of streaming usage events; failure to write its
-final response after accounting does not undo the engine work.
+accounted once, regardless of streaming usage events. A confirmed connection
+reset or response-write failure counts as cancellation. TCP read EOF alone
+is not a disconnect: clients may half-close their write side and still read
+the response. Consequently, a graceful full close can remain undetected until
+the server writes, and queued or prefill work may continue in the meantime.
+Writes can also succeed before a disconnect is reported, so not every closed
+client can be counted as cancelled.
 
 The two `relay_live_*` counters include work from requests later cancelled or
 failed, and scheduler-emitted tokens are not necessarily delivered to a
