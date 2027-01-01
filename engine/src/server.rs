@@ -75,9 +75,16 @@ impl GenRequest {
         }));
     }
     pub fn client_gone(&self) -> bool {
+        self.check_client(false)
+    }
+    /// Final accounting must not treat a newly observed TCP EOF as proof of cancellation.
+    pub fn client_cancelled(&self) -> bool {
+        self.check_client(true)
+    }
+    fn check_client(&self, confirmed_only: bool) -> bool {
         self.client.as_ref().map_or(false, |c| {
             if c.gone.load(Ordering::Relaxed) { return true; }
-            if peer_gone(&c.stream, c.eof_is_disconnect) {
+            if peer_gone(&c.stream, c.eof_is_disconnect && !confirmed_only) {
                 c.gone.store(true, Ordering::Relaxed);
                 return true;
             }

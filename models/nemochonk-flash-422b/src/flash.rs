@@ -1458,6 +1458,7 @@ impl NemoFlash {
             let rows: Vec<Row> = (pos..end).map(|p| Row { slot, tok: prompt[p], pos: p }).collect();
             last_idx = rows.len() - 1;
             self.forward(&rows)?;
+            if let Some(report) = progress.as_mut() { report(end - pos); }
             if self.has_mtp() {
                 if pos > 0 {
                     self.mtp_catchup_one(slot, prompt[pos], pos - 1)?;
@@ -1475,7 +1476,6 @@ impl NemoFlash {
             if sys_split == Some(end) && end < plen {
                 self.save_ck(slot, last_idx, prompt[..end].to_vec())?;
             }
-            if let Some(report) = progress.as_mut() { report(end - pos); }
             pos = end;
         }
         self.save_ck(slot, last_idx, prompt.to_vec())?;

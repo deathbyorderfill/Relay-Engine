@@ -51,13 +51,18 @@ disconnects and requests with `max_tokens: 0` are not. A stop-string
 completion that returns no engine statistics is excluded. Token counts follow
 the server's usage convention: stop IDs are excluded, hidden tokens count, and
 speculative drafts not emitted as output do not count. A completion is
-accounted once, regardless of streaming usage events. A confirmed connection
-reset or response-write failure counts as cancellation. TCP read EOF alone
-is not a disconnect: clients may half-close their write side and still read
-the response. Consequently, a graceful full close can remain undetected until
-the server writes, and queued or prefill work may continue in the meantime.
-Writes can also succeed before a disconnect is reported, so not every closed
-client can be counted as cancelled.
+accounted once, regardless of streaming usage events. A connection reset,
+response-write failure, or cancellation acted on by the engine counts as a
+cancellation. Final accounting does not classify an otherwise completed
+request as cancelled merely because it observes TCP EOF.
+
+By default, Nano, Trellis and Flash treat TCP read EOF as a disconnect while
+waiting or generating, even with metrics disabled. This cancels abandoned
+queued and prefill work, but also stops clients that half-close their write
+side while still expecting a response. Set `RELAY_ALLOW_TCP_HALF_CLOSE=1`
+at startup to allow those clients: EOF alone will no longer cancel work.
+With that opt-in, graceful full closes can remain undetected until a write
+fails, or be missed if writes succeed before the disconnect is reported.
 
 The two `relay_live_*` counters include work from requests later cancelled or
 failed, and scheduler-emitted tokens are not necessarily delivered to a

@@ -636,9 +636,9 @@ fn run(mut m: &mut Nemo, rx: Receiver<Job>, telemetry: Option<&Telemetry>) -> R<
             } else {
                 m.forward(&rows)?;
             }
+            if let Some(ticket) = &mut seqs[i].job.ticket { ticket.prefill(n); }
             m.cuts_done(si)?;
             seqs[i].fed += n;
-            if let Some(ticket) = &mut seqs[i].job.ticket { ticket.prefill(n); }
             let done = seqs[i].fed == plen;
             // MTP cache for every position whose successor is a prompt token
             let nm = if done { n - 1 } else { n };

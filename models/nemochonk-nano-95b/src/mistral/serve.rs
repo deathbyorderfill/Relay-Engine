@@ -20,7 +20,9 @@ pub const DEFAULT_MIN_P: f32 = 0.005;
 /// Chat replies that set no `max_tokens` (reasoning counts against it).
 pub const DEFAULT_MAX_TOKENS: usize = 8192;
 
-pub struct Server { pub tok: Arc<Tekken>, pub engine: Arc<dyn Engine>, pub model: String, pub aliases: Vec<String> }
+pub struct Server { pub tok: Arc<Tekken>, pub engine: Arc<dyn Engine>, pub model: String, pub aliases: Vec<String>, pub allow_half_close: bool }
+
+pub fn half_close_enabled(value: Option<&str>) -> bool { value == Some("1") }
 
 pub fn model_aliases(primary: &str, value: &str) -> Vec<String> {
     let mut aliases = Vec::new();
@@ -37,7 +39,8 @@ pub fn serve(addr: &str, model_dir: &str, engine: Arc<dyn Engine>, model_name: &
 
 pub fn serve_with_aliases(addr: &str, model_dir: &str, engine: Arc<dyn Engine>, model_name: &str, aliases: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let tok = Arc::new(Tekken::load(model_dir)?);
-    Arc::new(Server { tok, engine, model: model_name.to_string(), aliases }).serve(addr)?;
+    let allow_half_close = half_close_enabled(std::env::var("RELAY_ALLOW_TCP_HALF_CLOSE").ok().as_deref());
+    Arc::new(Server { tok, engine, model: model_name.to_string(), aliases, allow_half_close }).serve(addr)?;
     Ok(())
 }
 
@@ -208,7 +211,7 @@ impl Server {
         let (g, open_think) = match chat::render(&self.tok, body).and_then(|p| {
             let mut g = self.gen_request(body, p.ids, DEFAULT_MAX_TOKENS)?;
             g.images = p.images;
-            g.watch_client(w, false);
+            g.watch_client(w, !self.allow_half_close);
             g.must = self.must(body, p.open_think)?;
             Ok((g, p.open_think))
         }) {
@@ -245,7 +248,7 @@ impl Server {
         }) };
         let returned_stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
         let generated_ok = res.is_ok();
-        let cancelled = self.engine.telemetry().is_some() && (io_err.is_some() || g.client_gone());
+        let cancelled = self.engine.telemetry().is_some() && (io_err.is_some() || g.client_cancelled());
         let response = (|| {
             if let Some(e) = io_err { return Err(e); }
             let st = match res {
@@ -298,7 +301,7 @@ impl Server {
             Err(e) => return respond(w, 400, &err_body(&e)),
         };
         if let Some(e) = too_long(g.prompt.len(), self.engine.context()) { return respond(w, 400, &e); }
-        g.watch_client(w, false);
+        g.watch_client(w, !self.allow_half_close);
         let stream = flag(body, "stream");
         let show_special = body.get("skip_special_tokens").and_then(|x| x.as_bool()) == Some(false);
         let stops: Vec<String> = match body.get("stop") {
@@ -329,7 +332,7 @@ impl Server {
         }) };
         let returned_stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
         let generated_ok = res.is_ok();
-        let cancelled = self.engine.telemetry().is_some() && (io_err.is_some() || g.client_gone());
+        let cancelled = self.engine.telemetry().is_some() && (io_err.is_some() || g.client_cancelled());
         let response = (|| {
             if let Some(e) = io_err { return Err(e); }
             let st = match res {

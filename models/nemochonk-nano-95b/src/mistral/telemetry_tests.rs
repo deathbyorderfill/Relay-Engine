@@ -64,7 +64,7 @@ fn models_advertise_primary_and_deduplicated_json_safe_aliases() {
     let make_server = |aliases| Arc::new(Server {
         tok: Arc::new(Tekken::test_tokenizer()),
         engine: Arc::new(FakeEngine { telemetry: Some(Telemetry::new(2, 512)), worker: WorkerState::new() }),
-        model: "nemochonk-nano".into(), aliases,
+        model: "nemochonk-nano".into(), aliases, allow_half_close: false,
     });
     let parse = |response: String| Json::parse(response.split_once("\r\n\n").unwrap().1).unwrap();
     let default = parse(call(make_server(model_aliases("nemochonk-nano", "")), "GET", "/v1/models", "", false));
@@ -96,7 +96,7 @@ fn http_health_metrics_and_duplicate_stream_usage() {
     let state = WorkerState::new();
     let _worker = state.started();
     let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
-        engine: Arc::new(FakeEngine { telemetry: Some(telemetry.clone()), worker: state }), model: "test".into(), aliases: vec![] });
+        engine: Arc::new(FakeEngine { telemetry: Some(telemetry.clone()), worker: state }), model: "test".into(), aliases: vec![], allow_half_close: false });
     let health = call(server.clone(), "GET", "/health", "", false);
     assert!(health.contains("HTTP/1.1 200 OK"));
     assert!(health.contains("\"engine_state\":\"running\""));
@@ -140,7 +140,7 @@ fn metrics_off_returns_404_health_tracks_worker() {
     let state = WorkerState::new();
     let worker = state.started();
     let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
-        engine: Arc::new(FakeEngine { telemetry: None, worker: state }), model: "test".into(), aliases: vec![] });
+        engine: Arc::new(FakeEngine { telemetry: None, worker: state }), model: "test".into(), aliases: vec![], allow_half_close: false });
     assert!(call(server.clone(), "GET", "/metrics", "", false).contains("HTTP/1.1 404"));
     assert!(call(server.clone(), "GET", "/health", "", false).contains("HTTP/1.1 200"));
     drop(worker);
@@ -150,11 +150,83 @@ fn metrics_off_returns_404_health_tracks_worker() {
 }
 
 #[test]
+fn half_close_policy_requires_exact_opt_in() {
+    assert!(!half_close_enabled(None));
+    assert!(!half_close_enabled(Some("0")));
+    assert!(!half_close_enabled(Some("true")));
+    assert!(half_close_enabled(Some("1")));
+}
+
+#[test]
+fn default_policy_cancels_graceful_closes_even_without_metrics() {
+    struct WaitingEngine {
+        telemetry: Option<Arc<Telemetry>>,
+        entered: std::sync::mpsc::Sender<()>,
+        cancelled: std::sync::mpsc::Sender<()>,
+    }
+    impl Engine for WaitingEngine {
+        fn telemetry(&self) -> Option<&Arc<Telemetry>> { self.telemetry.as_ref() }
+        fn generate(&self, r: &GenRequest, _: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
+            let mut ticket = self.telemetry.as_ref().map(|t| t.enqueue());
+            if r.max_tokens == 6 { if let Some(t) = &mut ticket { t.admit(); } }
+            self.entered.send(()).unwrap();
+            for _ in 0..500 {
+                if r.client_gone() {
+                    self.cancelled.send(()).unwrap();
+                    return Err("client left".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err("timeout".into())
+        }
+    }
+    for metrics in [false, true] {
+        let telemetry = metrics.then(|| Telemetry::new(1, 512));
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (cancelled, cancellations) = std::sync::mpsc::channel();
+        let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
+            engine: Arc::new(WaitingEngine { telemetry: telemetry.clone(), entered, cancelled }),
+            model: "test".into(), aliases: vec![], allow_half_close: false });
+        for path in ["/v1/completions", "/v1/chat/completions"] {
+            for max in [6, 7] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = server.clone();
+                let worker = std::thread::spawn(move || {
+                    let (socket, _) = listener.accept().unwrap();
+                    let _ = server.conn(socket);
+                });
+                let mut client = TcpStream::connect(addr).unwrap();
+                let body = if path == "/v1/completions" {
+                    format!(r#"{{"prompt":[116,117],"max_tokens":{max}}}"#)
+                } else {
+                    format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":{max}}}"#)
+                };
+                write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                observed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                drop(client);
+                cancellations.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                worker.join().unwrap();
+            }
+        }
+        if let Some(t) = telemetry {
+            let text = t.render();
+            assert!(text.contains("relay_requests_cancelled_total 4\n"));
+            assert!(text.contains("relay_requests_cancelled_without_stats_total 4\n"));
+            assert!(text.contains("relay_requests_failed_total 0\n"));
+            assert!(text.contains("relay_requests_waiting 0\n"));
+            assert!(text.contains("relay_requests_running 0\n"));
+        }
+    }
+}
+
+#[test]
 fn half_closed_clients_receive_completions_and_get_credit() {
     struct WaitingEngine {
         telemetry: Arc<Telemetry>,
         entered: std::sync::mpsc::Sender<()>,
         proceed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        check_disconnect: bool,
     }
     impl Engine for WaitingEngine {
         fn telemetry(&self) -> Option<&Arc<Telemetry>> { Some(&self.telemetry) }
@@ -162,49 +234,51 @@ fn half_closed_clients_receive_completions_and_get_credit() {
             self.entered.send(()).unwrap();
             self.proceed.lock().unwrap().recv().unwrap();
             std::thread::sleep(std::time::Duration::from_millis(30));
-            if r.client_gone() { return Err("client left".into()); }
+            if self.check_disconnect && r.client_gone() { return Err("client left".into()); }
             emit(116);
             Ok(GenStats { cached: 1, ..Default::default() })
         }
     }
-    let telemetry = Telemetry::new(1, 512);
-    let (entered, observed) = std::sync::mpsc::channel();
-    let (proceed, ready) = std::sync::mpsc::channel();
-    let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
-        engine: Arc::new(WaitingEngine { telemetry: telemetry.clone(), entered, proceed: std::sync::Mutex::new(ready) }),
-        model: "test".into(), aliases: vec![] });
-    for path in ["/v1/completions", "/v1/chat/completions"] {
-        for stream in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = server.clone();
-            let worker = std::thread::spawn(move || {
-                let (socket, _) = listener.accept().unwrap();
-                server.conn(socket).unwrap();
-            });
-            let mut client = TcpStream::connect(addr).unwrap();
-            client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-            let body = if path == "/v1/completions" {
-                format!(r#"{{"prompt":[116,117],"max_tokens":5,"stream":{stream}}}"#)
-            } else {
-                format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":5,"stream":{stream}}}"#)
-            };
-            write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-            observed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            client.shutdown(std::net::Shutdown::Write).unwrap();
-            proceed.send(()).unwrap();
-            let mut response = String::new();
-            client.read_to_string(&mut response).unwrap();
-            worker.join().unwrap();
-            assert!(response.contains("HTTP/1.1 200 OK"));
-            assert!(response.contains("\"usage\""));
-            if stream { assert!(response.contains("data: [DONE]")); }
+    for allow_half_close in [true, false] {
+        let telemetry = Telemetry::new(1, 512);
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (proceed, ready) = std::sync::mpsc::channel();
+        let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
+            engine: Arc::new(WaitingEngine { telemetry: telemetry.clone(), entered, proceed: std::sync::Mutex::new(ready), check_disconnect: allow_half_close }),
+            model: "test".into(), aliases: vec![], allow_half_close });
+        for path in ["/v1/completions", "/v1/chat/completions"] {
+            for stream in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = server.clone();
+                let worker = std::thread::spawn(move || {
+                    let (socket, _) = listener.accept().unwrap();
+                    server.conn(socket).unwrap();
+                });
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let body = if path == "/v1/completions" {
+                    format!(r#"{{"prompt":[116,117],"max_tokens":5,"stream":{stream}}}"#)
+                } else {
+                    format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"max_tokens":5,"stream":{stream}}}"#)
+                };
+                write!(client, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                observed.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                proceed.send(()).unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                worker.join().unwrap();
+                assert!(response.contains("HTTP/1.1 200 OK"));
+                assert!(response.contains("\"usage\""));
+                if stream { assert!(response.contains("data: [DONE]")); }
+            }
         }
+        let text = telemetry.render();
+        assert!(text.contains("relay_requests_completed_total 4\n"));
+        assert!(text.contains("relay_requests_cancelled_total 0\n"));
+        assert!(text.contains("relay_requests_failed_total 0\n"));
     }
-    let text = telemetry.render();
-    assert!(text.contains("relay_requests_completed_total 4\n"));
-    assert!(text.contains("relay_requests_cancelled_total 0\n"));
-    assert!(text.contains("relay_requests_failed_total 0\n"));
 }
 
 #[test]
@@ -228,7 +302,7 @@ fn queued_and_running_disconnects_count_once_not_as_failures() {
     let telemetry = Telemetry::new(1, 512);
     let (entered, observed) = std::sync::mpsc::channel();
     let server = Arc::new(Server { tok: Arc::new(Tekken::test_tokenizer()),
-        engine: Arc::new(CancelEngine { telemetry: telemetry.clone(), entered }), model: "test".into(), aliases: vec![] });
+        engine: Arc::new(CancelEngine { telemetry: telemetry.clone(), entered }), model: "test".into(), aliases: vec![], allow_half_close: false });
     for (max, gauge) in [(7, "relay_requests_waiting 1\n"), (6, "relay_requests_running 1\n"), (9, "relay_requests_running 1\n")] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
