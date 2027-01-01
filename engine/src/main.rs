@@ -28,6 +28,7 @@ mod json;
 #[path = "../../models/nemochonk-flash-422b/src/flash_engine.rs"] mod flash_engine;
 mod safetensors;
 mod server;
+mod telemetry;
 mod tc;
 mod tok;
 #[path = "../../models/qwen4-35b-a3b/src/tools.rs"] mod tools;
@@ -277,17 +278,18 @@ fn nemo_serve(args: &[String], trellis: bool) -> Result<(), Box<dyn std::error::
     }
     let dir = *pos.first().ok_or("nemo-serve: missing <model dir>")?;
     let addr = pos.get(1).copied().unwrap_or("127.0.0.1:30001");
+    let aliases = mistral::serve::model_aliases("nemochonk-nano", &std::env::var("RELAY_MODEL_ALIASES").unwrap_or_default());
     // fail before loading 56 GiB of weights if another server already holds the port
     drop(std::net::TcpListener::bind(addr).map_err(|e| format!("{addr} is not free ({e}); is another nemo-serve running?"))?);
     if trellis {
         trellis_dirs(dir)?;
         let engine = nano_trellis::nemo_engine::NemoEngine::start(dir)?;
         eprintln!("nemo-trellis: serving on http://{addr}");
-        return mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano");
+        return mistral::serve::serve_with_aliases(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano", aliases);
     }
     let engine = nemo_engine::NemoEngine::start(dir)?;
     eprintln!("nemo: serving on http://{addr}");
-    mistral::serve::serve(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano")
+    mistral::serve::serve_with_aliases(addr, dir, std::sync::Arc::new(engine), "nemochonk-nano", aliases)
 }
 
 /// flash-serve <model dir> [addr]: OpenAI-compatible API for NemoChonk Flash 422B NVFP2+NVFP4.

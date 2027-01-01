@@ -16,4 +16,4 @@ path = "engine/src/main.rs"
 [profile.release]
 opt-level = 3
 debug = 1
-panic = "abort"
+panic = "unwind"

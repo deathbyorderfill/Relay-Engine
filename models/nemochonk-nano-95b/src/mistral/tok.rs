@@ -100,6 +100,24 @@ pub struct Tekken {
 }
 
 impl Tekken {
+    #[cfg(test)]
+    pub(crate) fn test_tokenizer() -> Tekken {
+        let names = ["<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+            "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+            "[ARGS]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]"];
+        let specials: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        let ctl = Ctl { bos: 0, eos: 1, inst: 2, inst_end: 3, tools: 4, tools_end: 5, results: 6,
+            results_end: 7, tool_calls: 8, sys: 9, sys_end: 10, args: 11, think: 12, think_end: 13,
+            settings: 14, settings_end: 15, img: 16, img_break: 17, img_end: 18 };
+        let mut bytes: Vec<Box<[u8]>> = vec![Box::default(); specials.len()];
+        let mut ranks = HashMap::new();
+        for n in 0..=255u32 {
+            let b = vec![n as u8]; ranks.insert(b.clone(), n); bytes.push(b.into_boxed_slice());
+        }
+        let literal = specials.iter().enumerate().map(|(i, s)| (s.clone(), i as u32)).collect();
+        Tekken { ranks, bytes, specials, literal, ctl, cache: Mutex::new(HashMap::new()) }
+    }
+
     /// Load `<model_dir>/tekken.json`.
     pub fn load(model_dir: &str) -> Result<Tekken, String> { Self::load_file(&format!("{model_dir}/tekken.json")) }
 

@@ -23,6 +23,7 @@ engine/                 shared core: CUDA driver bindings, weight loader, tensor
 models/                 production models (promoted from demobuilds); one folder each: src/ kernels/ scripts/ spec/ eval/ bench/
 scripts/demobuild.sh    create / list / drop demobuilds
 docs/PROMOTE.md         the gates a demobuild passes before it reaches main
+docs/TELEMETRY.md       Nemo and Nemo Trellis health and metrics contract
 ```
 
 ## Promoted Models
@@ -32,6 +33,12 @@ docs/PROMOTE.md         the gates a demobuild passes before it reaches main
 </p>
 
 ### NemoChonk Nano 95B-A7B (`models/nemochonk-nano-95b/`)
+
+For Nano and Trellis, `RELAY_MODEL_ALIASES=gx10-active` advertises an additional
+name in `/v1/models`. Multiple names can be comma-separated. Aliases are read
+at startup and do not change the loaded model or response model name.
+For Nano, Trellis and Flash, set `RELAY_METRICS=1` to enable the unauthenticated
+Prometheus endpoint; it is disabled by default.
 
 240-matrix GPU GPTQ v2 NVFP4 trunk + exact ReLU² activation-sparse column-major routed expert W2 (`531 GB/s` effective) + fused MTP speculative decoding with exact verification, cost-aware drafting and prompt lookup + built-in **Pixtral/Mistral-5 Vision** (on by default; pass `--no-vision` or `NEMO_VISION=0` to disable) on a single NVIDIA DGX Spark GB10 (240 GB/s):
 

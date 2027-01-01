@@ -1,14 +1,15 @@
 //! OpenAI-compatible serving engine for NemoChonk Flash 422B-A24B NVFP2+NVFP4 with built-in MTP speculative decoding.
 use crate::flash::{NemoFlash, Row, VOCAB};
 use crate::server::{Engine, GenRequest, GenStats};
+use crate::telemetry::{self, Telemetry, Ticket, WorkerState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 enum Ev { Tok(u32), Done(GenStats), Err(String) }
-struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool> }
-pub struct FlashEngine { tx: Mutex<Sender<Job>> }
+struct Job { r: GenRequest, out: Sender<Ev>, cancel: Arc<AtomicBool>, ticket: Option<Ticket> }
+pub struct FlashEngine { tx: Mutex<Sender<Job>>, telemetry: Option<Arc<Telemetry>>, worker: Arc<WorkerState>, context: usize }
 
 fn env_usize(k: &str, d: usize) -> usize { std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d) }
 
@@ -98,27 +99,35 @@ impl FlashEngine {
         let (tx, rx) = channel::<Job>();
         let (rtx, rrx) = channel::<Result<(), String>>();
         let dir = dir.to_string();
+        let maxpos = env_usize("FLASH_MAXPOS", 262144);
+        let mmax = env_usize("FLASH_MMAX", 256);
+        let telemetry = telemetry::metrics_enabled().then(|| Telemetry::new(1, maxpos));
+        let worker = WorkerState::new();
+        let thread_worker = worker.clone();
         std::thread::spawn(move || {
-            let maxpos = env_usize("FLASH_MAXPOS", 262144);
-            let mmax = env_usize("FLASH_MMAX", 256);
             let inst_id = crate::mistral::tok::Tekken::load(&dir).ok().map(|t| t.ctl.inst);
             let m = match NemoFlash::load(&dir, 1, maxpos, mmax) {
                 Ok(m) => m,
                 Err(e) => { let _ = rtx.send(Err(e.to_string())); return; }
             };
+            let _worker = thread_worker.started();
             let _ = rtx.send(Ok(()));
             run(m, rx, inst_id);
         });
         rrx.recv().map_err(|e| e.to_string())??;
-        Ok(FlashEngine { tx: Mutex::new(tx) })
+        Ok(FlashEngine { tx: Mutex::new(tx), telemetry, worker, context: maxpos })
     }
 }
 
 impl Engine for FlashEngine {
+    fn telemetry(&self) -> Option<&Arc<Telemetry>> { self.telemetry.as_ref() }
+    fn worker_running(&self) -> Option<bool> { Some(self.worker.running()) }
+    fn slots(&self) -> Option<usize> { Some(1) }
+    fn metrics_context(&self) -> Option<usize> { Some(self.context) }
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String> {
         let (otx, orx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone() }).map_err(|_| "engine stopped".to_string())?;
+        self.tx.lock().unwrap().send(Job { r: r.clone(), out: otx, cancel: cancel.clone(), ticket: self.telemetry.as_ref().map(|t| t.enqueue()) }).map_err(|_| "engine stopped".to_string())?;
         let mut open = true;
         loop {
             match orx.recv_timeout(std::time::Duration::from_millis(250)) {
@@ -134,7 +143,7 @@ impl Engine for FlashEngine {
 }
 
 fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
-    while let Ok(job) = rx.recv() {
+    while let Ok(mut job) = rx.recv() {
         // The client left while this waited its turn: skip it before it touches the prefix cache.
         if job.cancel.load(Ordering::Relaxed) || job.r.client_gone() {
             eprintln!("flash-req: prompt={} dropped: the client left while it was queued", job.r.prompt.len());
@@ -146,11 +155,21 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             let _ = job.out.send(Ev::Err(format!("prompt length {} out of range (maxpos={})", r.prompt.len(), m.maxpos)));
             continue;
         }
+        if let Some(ticket) = &mut job.ticket { ticket.admit(); }
+        let mut last_publish = job.ticket.as_ref().map(|_| Instant::now());
         // Detect system-prompt + tools prefix boundary (right after first [INST]) so new chats reuse it!
         let sys_split = inst_id.and_then(|iid| {
             r.prompt.iter().position(|&t| t == iid).and_then(|p| if p >= 128 && p + 1 < r.prompt.len() { Some(p + 1) } else { None })
         });
-        let (last_idx, cached) = match m.prefill_cached_cancel(0, &r.prompt, sys_split, Some(&job.cancel)) {
+        let prefill = if let Some(ticket) = &mut job.ticket {
+            m.prefill_cached_with_progress(0, &r.prompt, sys_split, Some(&job.cancel), Some(&mut |n| {
+                ticket.prefill(n);
+                if let Some(last) = &mut last_publish {
+                    if last.elapsed() >= std::time::Duration::from_millis(250) { ticket.publish(); *last = Instant::now(); }
+                }
+            }))
+        } else { m.prefill_cached_cancel(0, &r.prompt, sys_split, Some(&job.cancel)) };
+        let (last_idx, cached) = match prefill {
             Ok(x) => x,
             Err(e) => { let _ = job.out.send(Ev::Err(e.to_string())); continue; }
         };
@@ -171,6 +190,10 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
         let mut rounds = 0u64;
         let mut drafted = 0u64;
         let mut accepted = 0u64;
+        if let Some(ticket) = &mut job.ticket {
+            ticket.first_token();
+            if !r.stop_ids.contains(&next_tok) { ticket.generated(); }
+        }
         let _ = job.out.send(Ev::Tok(next_tok));
 
         let mut history = r.prompt.clone();
@@ -208,6 +231,7 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             let mut stop = false;
             loop {
                 let t = match &mut must { Some(q) => q.pass(preds[acc - 1]), None => preds[acc - 1] };
+                if !r.stop_ids.contains(&t) { if let Some(ticket) = &mut job.ticket { ticket.generated(); } }
                 let _ = job.out.send(Ev::Tok(t));
                 history.push(t);
                 gen += 1;
@@ -221,6 +245,9 @@ fn run(mut m: NemoFlash, rx: Receiver<Job>, inst_id: Option<u32>) {
             }
             last_base = base;
             last_acc = acc;
+            if let (Some(ticket), Some(last)) = (&mut job.ticket, &mut last_publish) {
+                if last.elapsed() >= std::time::Duration::from_millis(250) { ticket.publish(); *last = Instant::now(); }
+            }
             if stop || job.cancel.load(Ordering::Relaxed) || m.slots[0].len + 2 >= m.maxpos { break; }
             if m.has_mtp() || m.ngram_on {
                 let mut mrows = Vec::with_capacity(acc);
@@ -298,7 +325,21 @@ mod client_gone_tests {
             if !c { let _ = j.out.send(Ev::Tok(7)); }
             let _ = j.out.send(Ev::Done(GenStats::default()));
         });
-        (FlashEngine { tx: Mutex::new(tx) }, seen_rx)
+        (FlashEngine { tx: Mutex::new(tx), telemetry: None, worker: WorkerState::new(), context: 262144 }, seen_rx)
+    }
+
+    #[test]
+    fn flash_worker_liveness_and_metadata_need_no_gpu() {
+        let (engine, _) = engine(1);
+        assert_eq!(engine.worker_running(), Some(false));
+        let guard = engine.worker.started();
+        assert_eq!(engine.worker_running(), Some(true));
+        assert_eq!(engine.slots(), Some(1));
+        assert_eq!(engine.context(), None);
+        assert_eq!(engine.metrics_context(), Some(262144));
+        assert!(engine.telemetry().is_none());
+        drop(guard);
+        assert_eq!(engine.worker_running(), Some(false));
     }
 
     #[test]

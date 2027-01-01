@@ -97,6 +97,12 @@ pub trait Engine: Send + Sync {
     fn generate(&self, r: &GenRequest, emit: &mut dyn FnMut(u32) -> bool) -> Result<GenStats, String>;
     /// tokens one sequence can hold (prompt and answer); None: the engine does not say
     fn context(&self) -> Option<usize> { None }
+    /// Native telemetry when the scheduler supplies it.
+    fn telemetry(&self) -> Option<&Arc<crate::telemetry::Telemetry>> { None }
+    /// Scheduler-thread liveness when supplied by the engine.
+    fn worker_running(&self) -> Option<bool> { None }
+    fn slots(&self) -> Option<usize> { None }
+    fn metrics_context(&self) -> Option<usize> { self.context() }
     /// Exact prompt log-probabilities (full-vocab log-softmax, full-precision head), then up to `max_tokens` generated
     /// tokens with their log-probabilities. Not every engine can do it.
     fn score(&self, _r: &GenRequest) -> Result<ScoreOut, String> { Err("prompt scoring is not supported by this engine".into()) }
@@ -183,8 +189,12 @@ pub(crate) fn read_req(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<R
 }
 
 pub(crate) fn respond(w: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
-    let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Internal Server Error" };
+    let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 503 => "Service Unavailable", _ => "Internal Server Error" };
     write!(w, "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len())?;
+    w.flush()
+}
+pub(crate) fn respond_metrics(w: &mut TcpStream, body: &str) -> std::io::Result<()> {
+    write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len())?;
     w.flush()
 }
 /// a prompt that cannot fit: the wording and the code that clients look for to shorten a conversation and try again

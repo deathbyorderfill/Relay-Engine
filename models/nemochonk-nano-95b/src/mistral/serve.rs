@@ -5,7 +5,8 @@ use super::chat;
 use super::parse::{Ev, Parser};
 use super::tok::Tekken;
 use crate::json::{py_dumps, Json};
-use crate::server::{err_body, too_long, now, obj, read_req, respond, s, salt_of, Detok, Engine, GenRequest, GenStats, MustCall, StopScan, REQ_ID};
+use crate::server::{err_body, too_long, now, obj, read_req, respond, respond_metrics, s, salt_of, Detok, Engine, GenRequest, GenStats, MustCall, StopScan, REQ_ID};
+use crate::telemetry::{Outcome, ReturnedStats};
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -19,12 +20,24 @@ pub const DEFAULT_MIN_P: f32 = 0.005;
 /// Chat replies that set no `max_tokens` (reasoning counts against it).
 pub const DEFAULT_MAX_TOKENS: usize = 8192;
 
-pub struct Server { pub tok: Arc<Tekken>, pub engine: Arc<dyn Engine>, pub model: String }
+pub struct Server { pub tok: Arc<Tekken>, pub engine: Arc<dyn Engine>, pub model: String, pub aliases: Vec<String> }
+
+pub fn model_aliases(primary: &str, value: &str) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for alias in value.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != primary) {
+        if !aliases.iter().any(|a| a == alias) { aliases.push(alias.to_string()); }
+    }
+    aliases
+}
 
 /// Load the tokenizer from `model_dir` and serve `engine` on `addr` under the model id `model_name`. Blocks.
 pub fn serve(addr: &str, model_dir: &str, engine: Arc<dyn Engine>, model_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    serve_with_aliases(addr, model_dir, engine, model_name, vec![])
+}
+
+pub fn serve_with_aliases(addr: &str, model_dir: &str, engine: Arc<dyn Engine>, model_name: &str, aliases: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let tok = Arc::new(Tekken::load(model_dir)?);
-    Arc::new(Server { tok, engine, model: model_name.to_string() }).serve(addr)?;
+    Arc::new(Server { tok, engine, model: model_name.to_string(), aliases }).serve(addr)?;
     Ok(())
 }
 
@@ -88,11 +101,35 @@ impl Server {
             };
             match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
                 ("GET", "/v1/models") => {
-                    let mut v = vec![("id", s(&self.model)), ("object", s("model")), ("created", Json::Int(now())), ("owned_by", s("ferrite"))];
-                    if let Some(c) = self.engine.context() { v.push(("max_model_len", Json::Int(c as i64))); v.push(("context_length", Json::Int(c as i64))); }
-                    respond(&mut w, 200, &obj(vec![("object", s("list")), ("data", Json::Arr(vec![obj(v)]))]).dump())?
+                    let created = now();
+                    let context = self.engine.context();
+                    let models = std::iter::once(&self.model).chain(self.aliases.iter()).map(|id| {
+                        let mut v = vec![("id", s(id)), ("object", s("model")), ("created", Json::Int(created)), ("owned_by", s("ferrite"))];
+                        if let Some(c) = context { v.push(("max_model_len", Json::Int(c as i64))); v.push(("context_length", Json::Int(c as i64))); }
+                        obj(v)
+                    }).collect();
+                    respond(&mut w, 200, &obj(vec![("object", s("list")), ("data", Json::Arr(models))]).dump())?
                 }
-                ("GET", "/health") => respond(&mut w, 200, "{}")?,
+                ("GET", "/health") => {
+                    let running = self.engine.worker_running();
+                    let body = if let Some(alive) = running {
+                        let mut v = vec![("status", s(if alive { "ok" } else { "error" })), ("engine", s("relay")),
+                            ("engine_state", s(if alive { "running" } else { "stopped" }))];
+                        if let Some(n) = self.engine.slots() { v.push(("slots_total", Json::Int(n as i64))); }
+                        if let Some(n) = self.engine.metrics_context() { v.push(("context_tokens", Json::Int(n as i64))); }
+                        if let Some(t) = self.engine.telemetry() {
+                            let h = t.health();
+                            v.extend([("requests_running", Json::Int(h.running as i64)), ("requests_waiting", Json::Int(h.waiting as i64)),
+                                ("instance_id", s(&h.instance)), ("process_start_time_seconds", Json::Num(h.start))]);
+                        }
+                        obj(v).dump()
+                    } else { "{}".to_string() };
+                    respond(&mut w, if running == Some(false) { 503 } else { 200 }, &body)?;
+                },
+                ("GET", "/metrics") => match self.engine.telemetry() {
+                    Some(t) => respond_metrics(&mut w, &t.render())?,
+                    None => respond(&mut w, 404, &err_body("not found"))?,
+                },
                 ("POST", "/tokenize") => post(&mut w, &|w, b| self.tokenize(w, b))?,
                 ("POST", "/v1/chat/completions") => post(&mut w, &|w, b| self.chat(w, b))?,
                 ("POST", "/v1/completions") => post(&mut w, &|w, b| self.completions(w, b))?,
@@ -206,6 +243,13 @@ impl Server {
             }
             n < g.max_tokens
         }) };
+        if g.max_tokens != 0 {
+            if let Some(t) = self.engine.telemetry() {
+                let stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
+                let outcome = if io_err.is_some() || g.client_gone() { Outcome::Cancelled } else if res.is_ok() { Outcome::Completed } else { Outcome::Failed };
+                t.record_result(g.prompt.len(), n, stats, outcome);
+            }
+        }
         if let Some(e) = io_err { return Err(e); }
         let st = match res {
             Ok(st) => st,
@@ -278,6 +322,13 @@ impl Server {
             if scan.hit { finish = "stop"; return false; }
             n < g.max_tokens
         }) };
+        if g.max_tokens != 0 {
+            if let Some(t) = self.engine.telemetry() {
+                let stats = res.as_ref().ok().map(|st| ReturnedStats { cached: st.cached, drafted: st.drafted, accepted: st.accepted, prefill_s: st.prefill_s, decode_s: st.decode_s });
+                let outcome = if io_err.is_some() || g.client_gone() { Outcome::Cancelled } else if res.is_ok() { Outcome::Completed } else if scan.hit { Outcome::CompletedWithoutStats } else { Outcome::Failed };
+                t.record_result(g.prompt.len(), n, stats, outcome);
+            }
+        }
         if let Some(e) = io_err { return Err(e); }
         let st = match res {
             Ok(st) => st,
@@ -326,6 +377,7 @@ impl Engine for ScriptEngine {
                 ids.push(c.tool_calls); tok.encode_into(name, &mut ids);
                 ids.push(c.args); tok.encode_into(&py_dumps(&obj(vec![("input", s(&user))])), &mut ids);
             }
+
         }
         ids.push(c.eos);
         let mut must = r.must.clone();
@@ -333,3 +385,7 @@ impl Engine for ScriptEngine {
         Ok(GenStats { decode_s: t0.elapsed().as_secs_f64(), rounds: n as u64, ..Default::default() })
     }
 }
+
+#[cfg(test)]
+#[path = "telemetry_tests.rs"]
+mod telemetry_tests;
