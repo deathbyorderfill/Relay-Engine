@@ -22,7 +22,7 @@ impl Lin { fn blocks(&self) -> usize { self.n.div_ceil(256) } fn group(&self) ->
 #[repr(C)] #[derive(Clone, Copy, Default)] struct Mat { w: u64, y: u64, rs: u64, n: i32, b0: i32, f32_: i32, had: i32, cf: f32, ci: i32, ldy: i32, pad: i32 }
 #[repr(C)] #[derive(Clone, Copy)] struct Args { m: [Mat; 4], nm: i32, n: i32, used: u64, part: u64, cnt: u64, q: u64, t: u64 }
 struct Scratch { flat: DBuf, a8: DBuf, q: DBuf, t: DBuf, part: DBuf, cnt: DBuf }
-pub struct Body { _m: Vec<Module>, input: Func, act: Func, wr: Func, /* matrix whose input rows are already in the scratch of a stream */ ready: [std::cell::Cell<u64>; 2], dec: HashMap<usize, Vec<Func>>, bulk: HashMap<usize, Func>, bulk2: HashMap<usize, Func>, unpack: HashMap<usize, Func>, flat: Func, /* from this many rows on a matrix is taken apart once per pass (NEMO_NB_UNPACK, 0 = never) */ flat_from: usize, panel: i32, wide2: usize, tmp: [Scratch; 2], pub mats: HashMap<u64, Lin>, pub names: HashMap<String, u64>, _w: Vec<DBuf>, pub bytes: usize }
+pub struct Body { _m: Vec<Module>, input: Func, act: Func, wr: Func, wr2: Func, rec_norm: Func, /* matrix whose input rows are already in the scratch of a stream */ ready: [std::cell::Cell<u64>; 2], dec: HashMap<usize, Vec<Func>>, bulk: HashMap<usize, Func>, bulk2: HashMap<usize, Func>, unpack: HashMap<usize, Func>, flat: Func, /* from this many rows on a matrix is taken apart once per pass (NEMO_NB_UNPACK, 0 = never) */ flat_from: usize, panel: i32, wide2: usize, tmp: [Scratch; 2], pub mats: HashMap<u64, Lin>, pub names: HashMap<String, u64>, _w: Vec<DBuf>, pub bytes: usize }
 fn bsm2(c: usize) -> usize { 2 * (128 * 144 + 2 * lane_words(c) * 512) }
 fn bsm(c: usize) -> usize { 2 * (64 * 144 + 2 * lane_words(c) * 512) }
 
@@ -34,7 +34,7 @@ impl Body {
     /// `names`: in the order in which one launch would like to read them (matrices of one input next to each other)
     pub fn load(dir: &str, names: &[String], mmax: usize, s: &Stream) -> R<Body> {
         let (m, m2) = (Module::load(cuda::cubin("nemo_fq"))?, Module::load(cuda::cubin("nemo_fq2"))?);
-        let input = m.func("nb_in")?; let (act, wr) = (m.func("nb_act")?, m.func("nb_wr")?); let pack = m.func("nb_pack")?;
+        let input = m.func("nb_in")?; let (act, wr, wr2, rec_norm) = (m.func("nb_act")?, m.func("nb_wr")?, m.func("nb_wr2")?, m.func("nb_rec_norm")?); let pack = m.func("nb_pack")?;
         let (mut dec, mut bulk, mut bulk2, mut unpack) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let flat = m.func("nb_d")?; flat.set_max_dyn_smem(FLAT_SM as i32)?;
         let num = |k: &str, d: usize| std::env::var(k).ok().and_then(|x| x.parse().ok()).unwrap_or(d); let flat_from = num("NEMO_NB_UNPACK", 4096); let use_flat = flat_from != 0 && mmax >= flat_from;
@@ -64,7 +64,7 @@ impl Body {
             s.sync()?; bufs.push(si); bufs.push(rs); mats.insert(l.w, l); nms.insert(nm.clone(), l.w);
         }
         bufs.push(w);
-        Ok(Body { _m: vec![m, m2], input, act, wr, ready: Default::default(), dec, bulk, bulk2, unpack, flat, flat_from: if use_flat { flat_from } else { usize::MAX }, panel: num("NEMO_NB_PANEL", 16).max(1) as i32, wide2: std::env::var("NEMO_NB_WIDE").ok().and_then(|x| x.parse().ok()).unwrap_or(1), tmp: [scratch()?, scratch()?], mats, names: nms, _w: bufs, bytes: total })
+        Ok(Body { _m: vec![m, m2], input, act, wr, wr2, rec_norm, ready: Default::default(), dec, bulk, bulk2, unpack, flat, flat_from: if use_flat { flat_from } else { usize::MAX }, panel: num("NEMO_NB_PANEL", 16).max(1) as i32, wide2: std::env::var("NEMO_NB_WIDE").ok().and_then(|x| x.parse().ok()).unwrap_or(1), tmp: [scratch()?, scratch()?], mats, names: nms, _w: bufs, bytes: total })
     }
     /// can the step before this matrix make its input rows (long passes)?
     pub fn direct(&self, w: u64) -> bool { self.mats.get(&w).map_or(false, |l| l.rin == 128 && l.k <= 4096) }
@@ -78,13 +78,24 @@ impl Body {
         let (t, l) = (&self.tmp[side as usize], &self.mats[&w]); self.ready[side as usize].set(w); assert!(l.k == 3072);
         unsafe { self.wr.launch((m as u32, 1, 1), (1024, 1, 1), 0, s.s, &mut args![r, u, wr[0], wr[1], wr[2], ret[0], ret[1], ret[2], gain, rd[0], rd[1], rd[2], l.si, t.a8.ptr, t.t.ptr, t.q.ptr])?; } Ok(())
     }
+    /// residual streams R += U (+ U2), one read of them -> input rows of the matrices whose first one in memory is w; r1 = a second read (gain, factors, to)
+    pub fn from_write2(&self, w: u64, r: u64, u: u64, u2: u64, wr: [f32; 3], ret: [f32; 3], gain: u64, rd: [f32; 3], r1: Option<(u64, [f32; 3], u64)>, m: usize, side: bool, s: &Stream) -> R<()> {
+        let (t, l) = (&self.tmp[side as usize], &self.mats[&w]); self.ready[side as usize].set(w); assert!(l.k == 3072);
+        let (g1, q1, y1) = r1.unwrap_or((0, [0.0; 3], 0));
+        unsafe { self.wr2.launch((m as u32, 1, 1), (1024, 1, 1), 0, s.s, &mut args![r, u, u2, wr[0], wr[1], wr[2], ret[0], ret[1], ret[2], gain, rd[0], rd[1], rd[2], g1, q1[0], q1[1], q1[2], y1, l.si, t.a8.ptr, t.t.ptr, t.q.ptr])?; } Ok(())
+    }
+    /// sums of the state layers, normalised per head -> input rows of their output matrix w
+    pub fn from_rec_norm(&self, w: u64, yb: u64, onw: u64, m: usize, side: bool, s: &Stream) -> R<()> {
+        let (t, l) = (&self.tmp[side as usize], &self.mats[&w]); self.ready[side as usize].set(w); assert!(l.k == 1536);
+        unsafe { self.rec_norm.launch((m as u32, 1, 1), (384, 1, 1), 0, s.s, &mut args![yb, onw, l.si, t.a8.ptr, t.t.ptr, t.q.ptr])?; } Ok(())
+    }
     /// Y_i = X W_i^T for matrices of one input: (key, y, stride of y, bf16 out). `side`: which scratch, one per stream
     pub fn mm(&self, mats: &[(u64, u64, usize, bool)], x: u64, m: usize, wide: bool, side: bool, s: &Stream, pr: Prof) -> R<()> {
         let mut mats = mats.to_vec(); mats.sort_by_key(|q| q.0);
         let (t, l): (_, Vec<Lin>) = (&self.tmp[side as usize], mats.iter().map(|q| self.mats[&q.0]).collect()); let k = l[0].k;
         if l.iter().any(|q| q.k != k || q.rin != l[0].rin) { return Err("body matrices of one input that differ in it".into()); }
         let in_sm = if l[0].rin == 128 && (!wide || k <= 4096) { 0u32 } else { (4 * k + 1024) as u32 };
-        let rd = self.ready[side as usize].replace(0); if rd != 0 && !(wide && mats.len() == 1 && mats[0].0 == rd) { return Err("input rows were made for another matrix".into()); }
+        let rd = self.ready[side as usize].replace(0); if rd != 0 && !(wide && mats[0].0 == rd) { return Err("input rows were made for another matrix".into()); }
         if rd == 0 { pr("nb_in", &mut || { unsafe { self.input.launch((m as u32, 1, 1), (256, 1, 1), in_sm, s.s, &mut args![x, l[0].si, k as i32, l[0].rin, t.a8.ptr, t.t.ptr, 0u64, t.q.ptr, if wide { 1i32 } else { 2i32 }])?; } Ok(()) })?; }
         let mut a = 0;
         while a < l.len() {                                     // neighbours in memory with the same code share a launch, up to four

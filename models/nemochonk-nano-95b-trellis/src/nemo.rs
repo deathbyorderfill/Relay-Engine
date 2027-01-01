@@ -181,17 +181,17 @@ pub struct Nemo {
 /// entries of one row's key list in kernels/nemo_tr_pf.cu (LCAP)
 const LIST_CAP: usize = 5120;
 const PF_KERNELS: &[(&str, i32)] = &[("np_tiles", 0), ("np_fill", 0), ("np_e1", 128 * 144 + 64 * 288 + 128 * 8 + 64 * 8), ("np_e2", 4 * (128 * 64 + 512 + 64 * 144 + 512 + 256) + 128 * 144 + 512 + 512), ("np_mask", 0), ("np_rec", 0), ("np_rec1", 0), ("np_rec_norm", 0),
-    ("np_score", 2 * 128 * 272), ("np_score_cut", 2 * 64 * 144 + 64 * 272 + 32768 + 3072), ("np_pick", 0), ("np_cut", 0), ("np_topk_list", 4 * LIST_CAP as i32 + 65536), ("np_topk", 0), ("np_attn", 16 * 4112 + 256 * 80 + 128), ("np_t4", 2 * 128 * (80 + 272)), ("nd_g4_c1", 0), ("nd_g4_c2", 0), ("nd_g4_c3", 0), ("nd_g4_c4", 0), ("nd_e2", 0)];
+    ("np_score", 2 * 128 * 272), ("np_score_if", 2 * 128 * 272), ("np_score_cut", 2 * 64 * 144 + 64 * 272 + 32768 + 3072), ("np_pick", 0), ("np_cut", 0), ("np_topk_list", 4 * LIST_CAP as i32 + 65536), ("np_topk", 0), ("np_attn", 16 * 4112 + 256 * 80 + 128), ("np_t4", 2 * 128 * (80 + 272)), ("nd_g4_c1", 0), ("nd_g4_c2", 0), ("nd_g4_c3", 0), ("nd_g4_c4", 0), ("nd_e2", 0)];
 /// NEMO_DK bits: decode-pass kernels: trunk products in one long-run launch, stage-2 experts with many reads in flight, copy + snap in one
 /// length of a row of scores: nm_topk2 reads them 4 at a time, so every row has to start on 16 bytes
 fn score_ld(maxpos: usize) -> usize { (maxpos + 3) & !3 }
 /// kernels/nemo_nq.cu: name, dynamic shared memory
-const NQ_KERNELS: &[(&str, i32)] = &[("nq_x", 0), ("nq_e1_1", 82 << 10), ("nq_e1_2", 90 << 10), ("nq_e1_4", 68 << 10), ("nq_e1_8", 99 << 10), ("nq_tiles", 0), ("nq_p1", 99 << 10), ("nq_p2", 97 << 10), ("nq_tiles2", 0), ("nq_p1b", 99 << 10), ("nq_p2b", 99 << 10), ("nq_comb", 0), ("nq_e2", 62 << 10), ("nq_e2_c2", 44 << 10), ("nq_e2_s3", 38 << 10), ("nq_list", 27 << 10), ("nq_e2p", 98 << 10)];
+const NQ_KERNELS: &[(&str, i32)] = &[("nq_x", 0), ("nq_e1_1", 82 << 10), ("nq_e1_2", 90 << 10), ("nq_e1_4", 68 << 10), ("nq_e1_8", 99 << 10), ("nq_tiles", 0), ("nq_p1", 99 << 10), ("nq_p2", 97 << 10), ("nq_hist", 0), ("nq_tiles2", 0), ("nq_fill", 0), ("nq_p1b", 99 << 10), ("nq_p2b", 99 << 10), ("nq_comb", 0), ("nq_e2", 62 << 10), ("nq_e2_c2", 44 << 10), ("nq_e2_s3", 38 << 10), ("nq_list", 27 << 10), ("nq_e2p", 98 << 10)];
 const DK_G4: usize = 1; const DK_E2: usize = 2; const DK_Q8: usize = 4;
 /// NEMO_PF bits: the prefill kernels of nemo_pf.cu for passes of >= TC_MIN rows
 const PF_MOE: usize = 1; const PF_REC: usize = 2; const PF_ATT: usize = 4; const PF_MTP: usize = 8; const PF_GEMM: usize = 16; const PF_T4: usize = 32; const PF_X: usize = 64;
 const KERNELS: &[&str] = &["nm_embed", "nm_embed_override", "nm_norm", "nm_read", "nm_write", "nm_add", "nm_q8", "nm_q8o", "nm_q8w", "nm_gemm", "nm_act", "nm_route", "nm_exp1", "nm_exp2",
-    "nm_combine", "nm_gdp_conv", "nm_gdp_conv_fused", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_ikput", "nm_kvput", "nm_attn", "nm_idx_score", "nm_topk", "nm_topk2", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx2_sp", "nm_dx2_sp4", "nm_tr_w2_to_tmp", "nm_tr_w2_copyback", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gemv768_fp8", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2", "nm_gdp_rec9", "nm_deq4", "nm_syrk",
+    "nm_combine", "nm_gdp_conv", "nm_gdp_conv_fused", "nm_gdp_tail", "nm_gdp_rec", "nm_layernorm", "nm_put", "nm_ikput", "nm_kvput", "nm_attn", "nm_idx_score", "nm_topk", "nm_topk2", "nm_topk2_if", "nm_cat", "nm_argmax", "nm_gdp_tail_snap", "nm_argmax_p", "nm_xexp1", "nm_xexp2", "nm_enc8", "nm_wscale", "nm_screen", "nm_rescore", "nm_compact", "nm_transpose", "nm_idx_combine", "nm_selmask", "nm_softmax_mask", "nm_group", "nm_dexp1", "nm_dexp2", "nm_dx1", "nm_dx2", "nm_dx2_sp", "nm_dx2_sp4", "nm_tr_w2_to_tmp", "nm_tr_w2_copyback", "nm_dx1_r2", "nm_dx1_r1", "nm_route2", "nm_route2_nq", "nm_read2", "nm_act_q8", "nm_combine_norm", "nm_gemv768", "nm_gemv768_fp8", "nm_gdp_rec8", "nm_write_read", "nm_dx1_l4", "nm_dx1_l2", "nm_dx1c", "nm_dx1c8", "nm_group2", "nm_gdp_rec9", "nm_deq4", "nm_syrk",
     "nm_gdp_conv_tree", "nm_gdp_rec_tree", "nm_attn_tree", "nm_idx_score_tree", "nm_gdp_rec_log", "nm_gdp_settle", "nm_kv_compact", "nm_top4_p"];
 
 /// from this context on, prompt rows pick their 2048 keys from short lists (NEMO_CUT_FROM; huge = never)
@@ -580,7 +580,7 @@ impl Nemo {
             yc: z(mm * GDP_C * 2)?, nn: z(mm * 1536 * 2)?, mo: z(mm * D * 2)?, h1: z(mm * 12288 * 2)?, fo: z(mm * D * 2)?, ro: z(mm * D * 2)?,
             rl: z(mm * 512 * 4)?, ids: z(mm * 10 * 4)?, wts: z(mm * 10 * 4)?, z: z(mm * 768 * 2)?, xq8: z(mm * 768)?, xs8: z(mm * 32)?, nl: z(nq_t * 4448 * 2)?, nm: z((nq_t * 512).max((513 + mm * 10 / 256) << 10))?, nw: z(nq_t * 4)?, nx: z(nq_r * 4448)?, ns: z((nq_r * 32).max(if nq_t > 0 { ((513 + mm * 10 / 128) << 14).max((513 + mm * 10 / 256) * 3 << 14) } else { 0 }))?, ea: z(mm * 10 * 4096 * 2 + mm * 10 * 128)?, eo: z(mm * 10 * 768 * 4)?,
             ey: z(mm * 768 * 2)?, eyn: z(mm * 768 * 2)?, qin: z(mm * D * 2)?, iq: z(mm * 512 * 2)?, kw: z(mm * 132 * 2)?, ikn: z(mm * 128 * 2)?, ao: z(mm * 4096 * 2)?,
-            sel: z(mm * TOPK * 4)?, score: z(score_rows * score_ld(maxpos) * 4)?, hfin: z(mm * D * 2)?, logits: z(lmax * VOCAB * 4)?, amax: z(mm * 4)?, prob: z(mm * 4)?, cut: z(lmax * 4)?, cids: z(lmax * SCREEN_CAP * 4)?, ccnt: z(lmax * 4)?, clog: z(lmax * SCREEN_CAP * 4)?, ent: z((512 + mm * 10 / 64 + 1) * 3 * 4)?, est: z(513 * 4)?, yb: z(mm * 1536 * 4)?, prs: z(mm * 10 * 4)?, nexp: z(16)?,
+            sel: z(mm * TOPK * 4)?, score: z(score_rows * score_ld(maxpos) * 4)?, hfin: z(mm * D * 2)?, logits: z(lmax * VOCAB * 4)?, amax: z(mm * 4)?, prob: z(mm * 4)?, cut: z(lmax * 4)?, cids: z(lmax * SCREEN_CAP * 4)?, ccnt: z(lmax * 4)?, clog: z(lmax * SCREEN_CAP * 4)?, ent: z((512 + mm * 10 / 64 + 1) * 3 * 4)?, est: z(1537 * 4)?, yb: z(mm * 1536 * 4)?, prs: z(mm * 10 * 4)?, nexp: z(16)?,
             tok: z(mm * 4)?, rpos: z(mm * 4)?, nk: z(mm * 4)?, gfirst: z(mm * 4)?, gcnt: z(mm * 4)?, glast: z(mm * 4)?, tails: z(32 * mm * 8)?, gstate: z(32 * mm * 8)?,
             kdst: z(NATT * mm * 8)?, vdst: z(NATT * mm * 8)?, ikdst: z(NATT * mm * 8)?, kc: z(NATT * mm * 8)?, vc: z(NATT * mm * 8)?, ikc: z(NATT * mm * 8)?,
             snaps: z(32 * mm * 8)?, snapt: z(32 * mm * 8)?, hm: z(mm * D * 2)?, hs: z(mm * D * 2)?, t1: z(mm * D * 2)?, t2: z(mm * D * 2)?, mc: z(mm * 2 * D * 2)?, r0: z(mm * D * 2)?, r1: z(mm * D * 2)?,
@@ -624,7 +624,7 @@ impl Nemo {
         let (img_ovr_src, img_ovr_dst) = (DBuf::new(mmax * 4)?, DBuf::new(mmax * 4)?);
         let lst_off = { let k = ((cpos / 16 + 256) * 256) as u64; [k, k + (mmax * 4) as u64, k + (mmax * 8) as u64] };
         let lst = DBuf::new(lst_off[2] as usize + 256)?;
-        let stage = std::cell::RefCell::new(cuda::Pinned::new(128 * 1024)?);
+        let stage = std::cell::RefCell::new(cuda::Pinned::new(16 << 20)?);
         let pf = env_usize("NEMO_PF", 0xFFFF);
         Ok(Nemo { body, _mnq: mnq, _nq_bufs: nq_bufs, trial: Default::default(), cuts: vec![], cutr: z(CUTS * 4)?, cutd: z(CUTS * 8)?, pf, px_min: env_usize("NEMO_PX_MIN", 384).max(TC_MIN), ovl_pf: env_bool("NEMO_OVERLAP_PF", true), skip_max: env_usize("NEMO_SKIP_MAX", 32) as i32, g4_min: env_usize("NEMO_G4_MIN", 5), g4_mode: env_usize("NEMO_G4", 1), g4_on: Default::default(), skip: Default::default(), dk: env_usize("NEMO_DK", 0xFFFF), _mpf: mpf, cache_only: std::cell::Cell::new(false), t4: t4list.iter().map(|(n, p, a, b)| (*p, (n.clone(), *a, *b))).collect(), cap: std::cell::RefCell::new(None),
             cap_alias: std::cell::RefCell::new(HashMap::new()), in_gemms: std::cell::Cell::new(false), fp4, _fp4_bufs: fp4_bufs, s2: Stream::new()?, skp2, side: std::cell::Cell::new(false), ev_fork: cuda::Event::new()?, ev_join: cuda::Event::new()?, overlap: env_bool("NEMO_OVERLAP", true), overlap2: env_bool("NEMO_OVERLAP2", true),
@@ -946,6 +946,20 @@ impl Nemo {
         if let (true, Some(bd)) = (q8, self.direct(w1, m)) { return self.kp("nb_wr", || bd.from_write(w1, b.r.ptr, b.mo.ptr, p.wr, p.ret, f.norm, f.read, m, self.side.get(), self.cs())); }
         self.write_reads(p, b.mo.ptr, 0, m, &[(f.read, f.norm, b.xffn.ptr, q8)])
     }
+    /// the write that ends a block; in long passes together with the first read of the next one, straight into its input rows
+    fn write_next(&self, p: &Port, u: u64, u2: u64, next_bi: usize, m: usize, next: &[([f32; 3], u64, u64, bool)]) -> R<()> {
+        if let Some(Block { mix: Mix::Gdp(gi), moe, att_port, .. }) = self.blocks.get(next_bi) {
+            let (b, g) = (&self.b, &self.gdp[*gi]);
+            if let Some(wab) = g.wab {
+                let ws = [g.wq, g.wk, g.wv, g.wg, wab];
+                if let (true, Some(bd)) = (ws.iter().all(|&w| self.direct(w, m).is_some()), self.body.as_ref()) {
+                    let r1 = moe.as_ref().map(|mo| (mo.sc.norm, mo.sc.read, b.xsc.ptr));
+                    return self.kp("nb_wr2", || bd.from_write2(*ws.iter().min().unwrap(), b.r.ptr, u, u2, p.wr, p.ret, att_port.norm, att_port.read, r1, m, self.side.get(), self.cs()));
+                }
+            }
+        }
+        self.write_reads(p, u, u2, m, next)
+    }
     fn norm(&self, x: u64, ldx: usize, n: usize, w: u64, y: u64, ldy: usize, m: usize) -> R<()> {
         let (ldx_, n_, ldy_, eps) = (ldx as i32, n as i32, ldy as i32, 1e-5f32);
         self.l("nm_norm", (m as u32, 1), 256, &mut args![x, ldx_, n_, w, y, ldy_, eps])
@@ -1021,7 +1035,8 @@ impl Nemo {
                     let ckp = self.slots[self.pass.get().ok_or("save points in a shared pass")?.0].ck.ptr + (at * CK_BYTES + gi * 3 * GDP_C * 2) as u64;
                     for j in 0..3 { cuda::copy_d2d(ckp + (j * GDP_C * 2) as u64, u + ((r - 2 + j) * GDP_U * 2) as u64, GDP_C * 2, self.cs())?; }
                 }
-                self.lp("np_rec_norm", (((24 * m * 16 + 255) / 256) as u32, 1), 256, &mut args![yb, onw, nn, m_])?;
+                if let Some(bd) = self.direct(g.wo, m) { self.kp("nb_rec_norm", || bd.from_rec_norm(g.wo, yb, onw, m, self.side.get(), self.cs()))?; }
+                else { self.lp("np_rec_norm", (((24 * m * 16 + 255) / 256) as u32, 1), 256, &mut args![yb, onw, nn, m_])?; }
             } else if snap && slog() {
                 let (lgs, pnd, gi_, none) = (b.lgs.ptr, b.pnd.ptr, gi as i32, 0u64);
                 self.l("nm_gdp_rec_log", (24, ng as u32), 512, &mut args![yc, u, ldu, ab, al, db, onw, gf, gc, none, gs, lgs, pnd, gi_, nn])?;
@@ -1031,7 +1046,7 @@ impl Nemo {
             if !fuse_conv {
                 if snap { let st = b.snapt.ptr + (gi * ps * 8) as u64; self.l("nm_gdp_tail_snap", (66, m as u32), 256, &mut args![u, ldu, rpos, tails, st])?; }
                 let gl = b.glast.ptr;
-                self.l("nm_gdp_tail", (66, ng as u32), 256, &mut args![u, ldu, rpos, tails, gl])?;
+                self.l("nm_gdp_tail", (9, ng as u32), 256, &mut args![u, ldu, rpos, tails, gl])?;
             }
         }
         self.pm("gdp conv+rec");
@@ -1100,9 +1115,18 @@ impl Nemo {
                         self.lp("np_topk_list", (mc as u32, 1), 1024, &mut args![sc, cnt, nk_, selp, bad])?;
                         r0 += mc;
                     }
-                    self.s.sync()?;
-                    let miss = self.lst.download_at::<i32>(self.lst_off[2] as usize / 4, 1)?[0];
-                    if miss != 0 { if env_bool("LAB_CUT_LOG", false) { eprintln!("key lists: {miss} of {m} rows did not fit"); } plain = true; r0 = 0; }
+                    // LAB_FORCE_MISS (test): forget the choice of the lists; 1 = and take the way for lists that did not fit
+                    let lab = env_usize("LAB_FORCE_MISS", 0);
+                    if lab != 0 { cuda::zero_async(b.sel.ptr, m * TOPK * 4, &self.s)?; if lab == 1 { cuda::copy_d2d(bad, nk, 4, &self.s)?; } }
+                    if env_bool("LAB_CUT_LOG", false) { self.s.sync()?; let miss = self.lst.download_at::<i32>(self.lst_off[2] as usize / 4, 1)?[0]; if miss != 0 { eprintln!("key lists: {miss} of {m} rows did not fit"); } }
+                    // lists that did not fit (rare): the plain way for the whole pass. The kernels look at `bad` themselves, so that nothing has to wait for the GPU here
+                    let per = (b.score.bytes / (4 * npad) / 32 * 32).max(32);
+                    for r in (0..m).step_by(per) {
+                        let mc = per.min(m - r);
+                        let (iqp, kwp, nk_, sc, selp, ld, m_) = (b.iq.ptr + (r * 512 * 2) as u64, b.kw.ptr + (r * 132 * 2) as u64, nk + (r * 4) as u64, b.score.ptr, b.sel.ptr + (r * TOPK * 4) as u64, npad as i32, mc as i32);
+                        self.lp("np_score_if", ((npad / 128) as u32, ((mc + 31) / 32) as u32), 256, &mut args![iqp, ikb, kwp, sc, ld, m_, bad])?;
+                        self.l("nm_topk2_if", (mc as u32, 1), 1024, &mut args![sc, ld, nk_, selp, bad])?;
+                    }
                 }
                 let per = (b.score.bytes / (4 * npad) / 32 * 32).max(32);
                 while plain && r0 < m {
@@ -1197,7 +1221,11 @@ impl Nemo {
         self.gemms(x, D, D, m, &[(mo.gate, 512, b.rl.ptr, 512, false), (mo.down, 768, b.z.ptr, 768, true)])?;
         let (rl, bias, ids, wts) = (b.rl.ptr, mo.bias, b.ids.ptr, b.wts.ptr);
         let grouped = self.fuse && m == 1;
-        if self.fuse {
+        let fused_x = self.fuse && mo.nq.is_some();          // router and 8-bit inputs of the experts in one launch
+        if fused_x {
+            let (g, entp, prsp, nx, zp, xq, xs) = (grouped as i32, b.ent.ptr, b.prs.ptr, b.nexp.ptr, b.z.ptr, b.xq8.ptr, b.xs8.ptr);
+            self.l("nm_route2_nq", (m as u32, 1), 512, &mut args![rl, bias, ids, wts, g, entp, prsp, nx, zp, xq, xs])?;
+        } else if self.fuse {
             let (g, entp, prsp, nx, zp, sz) = (grouped as i32, b.ent.ptr, b.prs.ptr, b.nexp.ptr, b.z.ptr, (self.expert_a8 && m < TC_MIN && mo.nq.is_none()) as i32);
             self.l("nm_route2", (m as u32, 1), 512, &mut args![rl, bias, ids, wts, g, entp, prsp, nx, zp, sz])?;
         } else { self.l("nm_route", (m as u32, 1), 512, &mut args![rl, bias, ids, wts])?; }
@@ -1209,14 +1237,15 @@ impl Nemo {
         let p = (m * 10) as u32; let mut half = false;          // expert outputs in bf16
         if let Some(tab) = &mo.nq {
             let (tab, entp, prsp, nx, pp, xq, xs) = (tab.ptr, b.ent.ptr, b.prs.ptr, b.nexp.ptr, p as i32, b.xq8.ptr, b.xs8.ptr);
-            self.lp("nq_x", (m as u32, 1), 192, &mut args![z, xq, xs])?;
+            if !fused_x { self.lp("nq_x", (m as u32, 1), 192, &mut args![z, xq, xs])?; }
             if self.pf & PF_X != 0 && m >= self.px_min {
                 let (est, msk, xp, sc, tiles) = (b.est.ptr, b.nm.ptr, b.nx.ptr, b.ns.ptr, 512 + p / 128);
                 if self.fuse && env_usize("NEMO_NQ256", 1) != 0 {
                     half = true;
                     let tiles = 512 + p / 256;
-                    self.lp("nq_tiles2", (1, 1), 1024, &mut args![ids, pp, est, entp, nx])?;
-                    self.lp("np_fill", (512, 1), 256, &mut args![ids, pp, est, prsp])?;
+                    self.lp("nq_hist", (32, 1), 256, &mut args![ids, pp, est])?;
+                    self.lp("nq_tiles2", (1, 1), 512, &mut args![est, entp, nx])?;
+                    self.lp("nq_fill", (p.div_ceil(256), 1), 256, &mut args![ids, pp, est, prsp])?;
                     self.lp("nq_p1b", (8, tiles), 512, &mut args![tab, entp, nx, prsp, xq, xs, xp, sc, msk])?;
                     let pk = sc + ((tiles as u64) << 15); self.lp("nq_p2b", (6, tiles), 512, &mut args![tab, entp, nx, prsp, xp, sc, msk, eo, pk])?;
                 } else {
@@ -1566,7 +1595,7 @@ impl Nemo {
         self.pass.set(if !is_tree && rows.windows(2).all(|w| w[0].slot == w[1].slot && w[0].pos + 1 == w[1].pos) { Some((rows[0].slot, rows[0].pos)) } else { None });
         let b = &self.b;
         let tok: Vec<i32> = rows.iter().map(|r| r.tok as i32).collect();
-        if m < TC_MIN {
+        if m < TC_MIN || soff + tok.len() * 4 + 32 <= self.stage.borrow().bytes {
             self.stage_htod(b.tok.ptr, &mut soff, &tok)?;
             if let (Some(tb), Some(tm)) = (tbase, tmask) {
                 self.stage_htod(b.tbase.ptr, &mut soff, tb)?;
@@ -1718,11 +1747,11 @@ impl Nemo {
             match blk.mix { Mix::Gdp(gi) => self.gdp_mix(gi, m, ng, snap)?, Mix::Att(ai) => self.att_mix(ai, m, any_sparse)? }
             let next = opening(bi + 1);
             match blk.ffn {
-                Ffn::None => self.write_reads(&blk.att_port, b.mo.ptr, 0, m, &next)?,
+                Ffn::None => self.write_next(&blk.att_port, b.mo.ptr, 0, bi + 1, m, &next)?,
                 Ffn::Dense => {
                     self.write_ffn(blk, blk.dw1, m, q8)?;
                     self.ffn(blk.dw1, blk.dw2, 12288, b.xffn.ptr, b.fo.ptr, m, q8)?;
-                    self.write_reads(&blk.ffn_port, b.fo.ptr, 0, m, &next)?;
+                    self.write_next(&blk.ffn_port, b.fo.ptr, 0, bi + 1, m, &next)?;
                 }
                 Ffn::Moe => {
                     let mo = blk.moe.as_ref().unwrap();
@@ -1744,7 +1773,7 @@ impl Nemo {
                         self.routed(mo, m)?;
                         self.ffn(mo.sw1, mo.sw2, 4096, b.xffn.ptr, b.fo.ptr, m, q8)?;
                     }
-                    self.write_reads(&blk.ffn_port, b.ro.ptr, b.fo.ptr, m, &next)?;
+                    self.write_next(&blk.ffn_port, b.ro.ptr, b.fo.ptr, bi + 1, m, &next)?;
                 }
             }
             if let Some(t) = self.taps.borrow_mut().as_mut() {
@@ -1795,7 +1824,7 @@ impl Nemo {
         }
         self.pass.set(if ng == 1 { Some((rows[0].slot, rows[0].pos)) } else { None });
         let b = &self.b;
-        if m < TC_MIN {
+        if m < TC_MIN || soff + (tok.len() * 2 + gfirst.len() * 3) * 4 + (tails.len() + gstate.len() + snaps.len() + snapt.len()) * 8 + 256 <= self.stage.borrow().bytes {
             self.stage_htod(b.tok.ptr, &mut soff, &tok)?; self.stage_htod(b.rpos.ptr, &mut soff, &rpos)?;
             self.stage_htod(b.gfirst.ptr, &mut soff, &gfirst)?; self.stage_htod(b.gcnt.ptr, &mut soff, &gcnt)?; self.stage_htod(b.glast.ptr, &mut soff, &glast)?;
             self.stage_htod(b.tails.ptr, &mut soff, &tails)?; self.stage_htod(b.gstate.ptr, &mut soff, &gstate)?;

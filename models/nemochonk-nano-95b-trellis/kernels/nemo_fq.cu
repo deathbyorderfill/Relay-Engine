@@ -364,10 +364,63 @@ extern "C" __global__ void __launch_bounds__(256) nb_act(const bf16* X, const ui
         }
         return;
 }
+// a row of 3072 in shared memory -> input rows of a product (what nb_in does for long passes); the caller has synced after filling it
+__device__ __forceinline__ void nb_row3072_emit(const float* row, const uint32_t* S, int r, uint8_t* A, float* sc, float2* Q) {
+    constexpr int K = 3072, nblk = 24;
+    const int tid = threadIdx.x;
+    if (tid >= 384) { __syncthreads(); __syncthreads(); return; }
+    __shared__ float sb[32], mxs[24];
+    const int lane16 = tid & 15, hw = tid >> 4;
+    const unsigned mask16 = 0xFFFFu << (tid & 16);
+    const float nb = 0.08838834764831845f;
+    float f[8];
+    const int b = hw, i = (b << 4) | lane16;
+    const uint32_t s = S[i >> 2] >> (8 * (i & 3));
+#pragma unroll
+    for (int j = 0; j < 8; j++) f[j] = __uint_as_float(__float_as_uint(row[i * 8 + j]) ^ (s >> j & 1u) << 31);
+    had<8>(f);
+#pragma unroll
+    for (int d = 1; d < 16; d <<= 1) {
+#pragma unroll
+        for (int k = 0; k < 8; k++) { const float o = __shfl_xor_sync(mask16, f[k], d); f[k] = (lane16 & d) ? (o - f[k]) : (f[k] + o); }
+    }
+    float mx = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) mx = fmaxf(mx, fabsf(f[k]));
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask16, mx, d));
+    if (lane16 == 0) mxs[hw] = mx;
+    __syncthreads();
+    mx = 1e-8f / nb;
+#pragma unroll
+    for (int k = 0; k < 24; k++) mx = fmaxf(mx, mxs[k]);
+    const float scale = mx * nb / 127.f, iv = 127.f / mx;
+    if (tid == 0) reinterpret_cast<float*>(Q)[r] = scale;
+    const int q0 = (int)rintf(f[0] * iv), q1 = (int)rintf(f[1] * iv), q2 = (int)rintf(f[2] * iv), q3 = (int)rintf(f[3] * iv);
+    const int q4 = (int)rintf(f[4] * iv), q5 = (int)rintf(f[5] * iv), q6 = (int)rintf(f[6] * iv), q7 = (int)rintf(f[7] * iv);
+    int sum = (q0 + q1 + q2 + q3) + (q4 + q5 + q6 + q7);
+    const uint32_t o0 = (q0 & 255) | (q1 & 255) << 8 | (q2 & 255) << 16 | (uint32_t)q3 << 24;
+    const uint32_t o1 = (q4 & 255) | (q5 & 255) << 8 | (q6 & 255) << 16 | (uint32_t)q7 << 24;
+    uint8_t* at = A + ((size_t)(r >> 7) * nblk + b) * (2 * XT) + (r & 127) * XB + (lane16 << 3);
+    *reinterpret_cast<uint2*>(at) = make_uint2(o0, o1);
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) sum += __shfl_xor_sync(mask16, sum, d);
+    if (lane16 == 0) sb[b] = scale * (float)sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.f;
+#pragma unroll
+        for (int w = 0; w < 6; w++) {
+            const int base = w * 4;
+            t += (sb[base] + sb[base + 2]) + (sb[base + 1] + sb[base + 3]);
+        }
+        sc[r] = t;
+    }
+}
 // nm_write_read with one read + nb_in: the residual streams move on and the read goes straight into the input rows of the next product. K = 3072; same bits.  grid M, block 1024
 extern "C" __global__ void __launch_bounds__(1024) nb_wr(bf16* __restrict__ R, const bf16* __restrict__ U, float w0, float w1, float w2, float r0, float r1, float r2, const bf16* __restrict__ W, float a0, float a1, float a2,
                                                           const uint32_t* S, uint8_t* A, float* sc, float2* Q) { PDL_LAUNCH; PDL_WAIT;
-    __shared__ float row[3072], wpart[32]; constexpr int K = 3072; const int tid = threadIdx.x, r = blockIdx.x;
+    __shared__ float row[3072], wpart[32]; const int tid = threadIdx.x, r = blockIdx.x;
     {   bf16* q = R + (size_t)r * 9216; const bf16* u = U + (size_t)r * 3072; float mx[3], sq = 0.f;
 #pragma unroll
         for (int c = 0; c < 3; c++) {
@@ -391,65 +444,107 @@ extern "C" __global__ void __launch_bounds__(1024) nb_wr(bf16* __restrict__ R, c
         }
         __syncthreads();
     }
-    if (tid >= 384) { __syncthreads(); __syncthreads(); return; }
-
-        __shared__ float sb[32], mxs[24];                // two arrays: a fast half-warp stores its sum while others still read the maxima
-        const int lane16 = tid & 15, hw = tid >> 4, nblk = K >> 7;
-        const unsigned mask16 = 0xFFFFu << (tid & 16);
-        const float nb = 0.08838834764831845f;
-        float fv[1][8];
-        float mx = 0.f;
-        { constexpr int it = 0;
-            const int b = hw + (it << 4);
-            const int i = (b << 4) | lane16;
-            float* f = fv[it]; const uint32_t s = S[i >> 2] >> (8 * (i & 3));
+    nb_row3072_emit(row, S, r, A, sc, Q);
+}
+// np_rec_norm + nb_in for the output product of a state layer (K = 1536 = 24 heads x 64); same bits.  grid M, block 384
+extern "C" __global__ void __launch_bounds__(384) nb_rec_norm(const float* __restrict__ YB, const bf16* __restrict__ onw,
+                                                              const uint32_t* __restrict__ S, uint8_t* __restrict__ A, float* __restrict__ sc, float2* __restrict__ Q) { PDL_LAUNCH; PDL_WAIT;
+    __shared__ float row[1536], sb[16], mxs[12];
+    const int tid = threadIdx.x, r = blockIdx.x, lane16 = tid & 15, hw = tid >> 4;
+    const unsigned mask16 = 0xFFFFu << (tid & 16);
+    {
+        const float4 f = reinterpret_cast<const float4*>(YB + (size_t)r * 1536 + hw * 64)[lane16];
+        float sq = __fmul_rn(f.x, f.x) + __fmul_rn(f.y, f.y) + __fmul_rn(f.z, f.z) + __fmul_rn(f.w, f.w);
 #pragma unroll
-            for (int j = 0; j < 8; j++) f[j] = __uint_as_float(__float_as_uint(row[i * 8 + j]) ^ (s >> j & 1u) << 31);
-            had<8>(f);
+        for (int d = 8; d > 0; d >>= 1) sq += __shfl_xor_sync(mask16, sq, d);
+        const float rs = rsqrtf(sq * (1.0f / 64.0f) + 1e-5f);
+        const uint2 wu = reinterpret_cast<const uint2*>(onw + hw * 64)[lane16];
+        const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.x));
+        const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.y));
+        float* d = row + hw * 64 + lane16 * 4;
+        d[0] = B2F(F2B(f.x * rs * w0.x)); d[1] = B2F(F2B(f.y * rs * w0.y));
+        d[2] = B2F(F2B(f.z * rs * w1.x)); d[3] = B2F(F2B(f.w * rs * w1.y));
+    }
+    __syncthreads();
+    if (tid >= 192) { __syncthreads(); __syncthreads(); return; }
+    constexpr int nblk = 12;
+    const float nb = 0.08838834764831845f;
+    const int b = hw, i = (b << 4) | lane16;
+    const uint32_t s = S[i >> 2] >> (8 * (i & 3));
+    float f[8];
 #pragma unroll
-            for (int d = 1; d < 16; d <<= 1) {
+    for (int j = 0; j < 8; j++) f[j] = __uint_as_float(__float_as_uint(row[i * 8 + j]) ^ (s >> j & 1u) << 31);
+    had<8>(f);
 #pragma unroll
-                for (int k = 0; k < 8; k++) { const float o = __shfl_xor_sync(mask16, f[k], d); f[k] = (lane16 & d) ? (o - f[k]) : (f[k] + o); }
-            }
+    for (int d = 1; d < 16; d <<= 1) {
 #pragma unroll
-            for (int k = 0; k < 8; k++) mx = fmaxf(mx, fabsf(f[k]));
+        for (int k = 0; k < 8; k++) { const float o = __shfl_xor_sync(mask16, f[k], d); f[k] = (lane16 & d) ? (o - f[k]) : (f[k] + o); }
+    }
+    float mx = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) mx = fmaxf(mx, fabsf(f[k]));
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask16, mx, d));
+    if (lane16 == 0) mxs[hw] = mx;
+    __syncthreads();
+    mx = 1e-8f / nb;
+#pragma unroll
+    for (int k = 0; k < 12; k++) mx = fmaxf(mx, mxs[k]);
+    const float scale = mx * nb / 127.f, iv = 127.f / mx;
+    if (tid == 0) reinterpret_cast<float*>(Q)[r] = scale;
+    const int q0 = (int)rintf(f[0] * iv), q1 = (int)rintf(f[1] * iv), q2 = (int)rintf(f[2] * iv), q3 = (int)rintf(f[3] * iv);
+    const int q4 = (int)rintf(f[4] * iv), q5 = (int)rintf(f[5] * iv), q6 = (int)rintf(f[6] * iv), q7 = (int)rintf(f[7] * iv);
+    int sum = (q0 + q1 + q2 + q3) + (q4 + q5 + q6 + q7);
+    const uint32_t o0 = (q0 & 255) | (q1 & 255) << 8 | (q2 & 255) << 16 | (uint32_t)q3 << 24;
+    const uint32_t o1 = (q4 & 255) | (q5 & 255) << 8 | (q6 & 255) << 16 | (uint32_t)q7 << 24;
+    uint8_t* at = A + ((size_t)(r >> 7) * nblk + b) * (2 * XT) + (r & 127) * XB + (lane16 << 3);
+    *reinterpret_cast<uint2*>(at) = make_uint2(o0, o1);
+#pragma unroll
+    for (int d = 8; d > 0; d >>= 1) sum += __shfl_xor_sync(mask16, sum, d);
+    if (lane16 == 0) sb[b] = scale * (float)sum;
+    __syncthreads();
+    if (tid == 0) {
+        float t = 0.f;
+#pragma unroll
+        for (int w = 0; w < 3; w++) {
+            const int base = w * 4;
+            t += (sb[base] + sb[base + 2]) + (sb[base + 1] + sb[base + 3]);
+        }
+        sc[r] = t;
+    }
+}
+// block write (U, U2 may be 0) + read of the next state layer straight into its input rows, and a second read (W1 may be 0) into Y1; same bits.  grid M, block 1024
+extern "C" __global__ void __launch_bounds__(1024) nb_wr2(bf16* __restrict__ R, const bf16* __restrict__ U, const bf16* __restrict__ U2,
+                                                           float w0, float w1, float w2, float r0, float r1, float r2,
+                                                           const bf16* __restrict__ W0, float a0, float a1, float a2,
+                                                           const bf16* __restrict__ W1, float b0, float b1, float b2, bf16* __restrict__ Y1,
+                                                           const uint32_t* S, uint8_t* A, float* sc, float2* Q) { PDL_LAUNCH; PDL_WAIT;
+    __shared__ float row[3072], wpart0[32], wpart1[32]; const int tid = threadIdx.x, r = blockIdx.x;
+    {   bf16* q = R + (size_t)r * 9216; const bf16* u = U + (size_t)r * 3072; const bf16* u2 = U2 ? U2 + (size_t)r * 3072 : nullptr;
+        float mx0[3], mx1[3], sq0 = 0.f, sq1 = 0.f;
+#pragma unroll
+        for (int c = 0; c < 3; c++) {
+            const int i = tid + 1024 * c; float v = B2F(u[i]); if (u2) v += B2F(u2[i]);
+            const bf16 x0 = F2B(v * w0 + B2F(q[i]) * r0), x1 = F2B(v * w1 + B2F(q[3072 + i]) * r1), x2 = F2B(v * w2 + B2F(q[6144 + i]) * r2);
+            q[i] = x0; q[3072 + i] = x1; q[6144 + i] = x2;
+            float t0 = a0 * B2F(x0); t0 += a1 * B2F(x1); t0 += a2 * B2F(x2); t0 = B2F(F2B(t0)); mx0[c] = t0; sq0 += t0 * t0;
+            if (W1) { float t1 = b0 * B2F(x0); t1 += b1 * B2F(x1); t1 += b2 * B2F(x2); t1 = B2F(F2B(t1)); mx1[c] = t1; sq1 += t1 * t1; }
         }
 #pragma unroll
-        for (int d = 8; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(mask16, mx, d));
-        if (lane16 == 0) mxs[hw] = mx;
+        for (int o = 16; o > 0; o >>= 1) { sq0 += __shfl_xor_sync(~0u, sq0, o); if (W1) sq1 += __shfl_xor_sync(~0u, sq1, o); }
+        if ((tid & 31) == 0) { wpart0[tid >> 5] = sq0; if (W1) wpart1[tid >> 5] = sq1; }
         __syncthreads();
-        mx = 1e-8f / nb;
+        float t0 = 0.f, t1 = 0.f; for (int k = 0; k < 32; k++) { t0 += wpart0[k]; if (W1) t1 += wpart1[k]; }
+        const float rs0 = 1.0f / sqrtf(t0 / 3072.0f + 1e-5f);
+        const float rs1 = W1 ? 1.0f / sqrtf(t1 / 3072.0f + 1e-5f) : 0.f;
+        bf16* y1 = Y1 ? Y1 + (size_t)r * 3072 : nullptr;
 #pragma unroll
-        for (int i = 0; i < 24; i++) mx = fmaxf(mx, mxs[i]);
-        const float scale = mx * nb / 127.f, iv = 127.f / mx;
-        if (tid == 0) reinterpret_cast<float*>(Q)[r] = scale;
-        { constexpr int it = 0;
-            const int b = hw + (it << 4);
-            const float* f = fv[it];
-            const int q0 = (int)rintf(f[0] * iv), q1 = (int)rintf(f[1] * iv), q2 = (int)rintf(f[2] * iv), q3 = (int)rintf(f[3] * iv);
-            const int q4 = (int)rintf(f[4] * iv), q5 = (int)rintf(f[5] * iv), q6 = (int)rintf(f[6] * iv), q7 = (int)rintf(f[7] * iv);
-            int sum = (q0 + q1 + q2 + q3) + (q4 + q5 + q6 + q7);
-            const uint32_t o0 = (q0 & 255) | (q1 & 255) << 8 | (q2 & 255) << 16 | (uint32_t)q3 << 24;
-            const uint32_t o1 = (q4 & 255) | (q5 & 255) << 8 | (q6 & 255) << 16 | (uint32_t)q7 << 24;
-            uint8_t* at = A + ((size_t)(r >> 7) * nblk + b) * (2 * XT) + (r & 127) * XB + (lane16 << 3);
-            *reinterpret_cast<uint2*>(at) = make_uint2(o0, o1);
-#pragma unroll
-            for (int d = 8; d > 0; d >>= 1) sum += __shfl_xor_sync(mask16, sum, d);
-            if (lane16 == 0) sb[b] = scale * (float)sum;
+        for (int c = 0; c < 3; c++) {
+            const int i = tid + 1024 * c;
+            row[i] = B2F(F2B(mx0[c] * rs0 * B2F(W0[i])));
+            if (W1) y1[i] = F2B(mx1[c] * rs1 * B2F(W1[i]));
         }
         __syncthreads();
-        if (tid == 0) {
-            float t = 0.f;
-#pragma unroll
-            for (int w = 0; w < 8; w++) {
-                const int base = w * 4;
-                const float v0 = base < nblk ? sb[base] : 0.f;
-                const float v1 = base + 1 < nblk ? sb[base + 1] : 0.f;
-                const float v2 = base + 2 < nblk ? sb[base + 2] : 0.f;
-                const float v3 = base + 3 < nblk ? sb[base + 3] : 0.f;
-                t += (v0 + v2) + (v1 + v3);
-            }
-            sc[r] = t;
-        }
-        return;
+    }
+    nb_row3072_emit(row, S, r, A, sc, Q);
 }

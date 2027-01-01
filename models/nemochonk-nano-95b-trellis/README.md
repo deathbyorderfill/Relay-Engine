@@ -74,6 +74,19 @@ recurrent state for every drafted token but write down what each one changes, wh
 the earlier build. A prompt that does not fit the context is refused with HTTP 400 `context_length_exceeded`, and `/v1/models` tells the context length.
 
 ## Reading long prompts
+Third round, 2026-12-31: reading is another 1-3 % faster and the text is the same. Only this model has the change; the other models keep their kernels.
+
+| tok/s | Before | Now |
+|---|---:|---:|
+| In the engine, 1K / 4K / 8K / 32K tokens | 4,364 / 5,882 / 6,261 / 6,084 | 4,405 / 6,061 / 6,433 / 6,263 |
+| Through the server, 6.4K / 27.6K tokens | 6,173 / 6,018 | 6,314 / 6,151 |
+| Writing, one request: prose / code / math / edit, `T=0` | 106.1 / 129.3 / 149.4 / 157.5 | 106.4 / 129.6 / 149.3 / 157.4 |
+| GSM8K, 1,319 questions | 1,280 | 1,280 |
+| MMLU-Pro, 350 questions | 295 | 295 |
+
+The tokens of a pass are sorted by expert in three parallel steps, the write before a state layer makes that layer's input rows, and key lists that do not fit are
+redone without waiting for the GPU. All 1,669 answers were identical to the build before. `LAB_FORCE_MISS=1` is a test switch that takes the way for lists that do not fit.
+
 Second round, 2026-12-31. Time to the first word through the server, one request, source code, best of 2-3 runs:
 
 | Prompt, tokens | Before | Now | Now, tok/s |

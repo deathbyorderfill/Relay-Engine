@@ -687,26 +687,61 @@ extern "C" __global__ void nq_tiles(const int* __restrict__ ids, int P, int* __r
     }
 }
 constexpr int T3 = 256;                                // tiles of the chain nq_tiles2 -> nq_p1b -> nq_p2b
-extern "C" __global__ void nq_tiles2(const int* __restrict__ ids, int P, int* __restrict__ est, int* __restrict__ tl, int* __restrict__ nt) { PDL_ENTRY
+// pairs sorted by expert, and their tiles, in three steps. The counters start at zero and are zeroed again by nq_tiles2.
+// est buffer layout: [0..512] = est[513], [513..1024] = cnt[512] (zeroed on exit of nq_tiles2), [1025..1536] = work[512] scatter cursors.
+// 1. grid (32, 1), block 256
+extern "C" __global__ void __launch_bounds__(256) nq_hist(const int* __restrict__ ids, int P, int* __restrict__ est) { PDL_ENTRY
     __shared__ int cnt[512];
     const int tid = threadIdx.x;
-    if (tid < 512) cnt[tid] = 0;
+    cnt[tid] = 0; cnt[tid + 256] = 0;
     __syncthreads();
-    for (int p = tid; p < P; p += 1024) atomicAdd(&cnt[ids[p]], 1);
+    const int stride = gridDim.x * 256;
+    for (int p = blockIdx.x * 256 + tid; p < P; p += stride) atomicAdd(&cnt[ids[p]], 1);
     __syncthreads();
-    if (tid == 0) {
-        int s = 0, j = 0;
-        for (int e = 0; e < 512; e++) {
-            est[e] = s;
-            const int c = cnt[e];
-            for (int o = 0; o < c; o += T3, j++) {
-                const int n = min(T3, c - o);
-                tl[3 * j] = e; tl[3 * j + 1] = s + o; tl[3 * j + 2] = n;
-            }
-            s += c;
-        }
-        est[512] = s; nt[0] = j;
+    int* gcnt = est + 513;
+    const int c0 = cnt[tid], c1 = cnt[tid + 256];
+    if (c0) atomicAdd(&gcnt[tid], c0);
+    if (c1) atomicAdd(&gcnt[tid + 256], c1);
+}
+// 2. grid (1, 1), block 512
+extern "C" __global__ void __launch_bounds__(512) nq_tiles2(int* __restrict__ est, int* __restrict__ tl, int* __restrict__ nt) { PDL_ENTRY
+    __shared__ int ws[16], wt[16];
+    const int e = threadIdx.x, lane = e & 31, w = e >> 5;
+    int* gcnt = est + 513; int* work = est + 1025;
+    const int c = gcnt[e]; gcnt[e] = 0;               // self-reset for next layer
+    const int nte = (c + T3 - 1) / T3;
+    int ps = c, pt = nte;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int xs = __shfl_up_sync(0xffffffffu, ps, d), xt = __shfl_up_sync(0xffffffffu, pt, d);
+        if (lane >= d) { ps += xs; pt += xt; }
     }
+    if (lane == 31) { ws[w] = ps; wt[w] = pt; }
+    __syncthreads();
+    if (w == 0 && lane < 16) {
+        int bs = ws[lane], bt = wt[lane];
+#pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            const int xs = __shfl_up_sync(0xffffu, bs, d), xt = __shfl_up_sync(0xffffu, bt, d);
+            if (lane >= d) { bs += xs; bt += xt; }
+        }
+        ws[lane] = bs; wt[lane] = bt;
+    }
+    __syncthreads();
+    const int prev_s = w ? ws[w - 1] : 0, prev_t = w ? wt[w - 1] : 0;
+    const int s = prev_s + ps - c, j0 = prev_t + pt - nte;
+    est[e] = s; work[e] = s;
+    if (e == 511) { est[512] = prev_s + ps; nt[0] = prev_t + pt; }
+    for (int o = 0, j = j0; o < c; o += T3, j++) {
+        tl[3 * j] = e; tl[3 * j + 1] = s + o; tl[3 * j + 2] = min(T3, c - o);
+    }
+}
+// 3. grid (ceil(P / 256), 1), block 256: single-pass scatter reading ids once
+extern "C" __global__ void __launch_bounds__(256) nq_fill(const int* __restrict__ ids, int P, int* __restrict__ est, int* __restrict__ prs) { PDL_ENTRY
+    const int p = blockIdx.x * 256 + threadIdx.x;
+    if (p >= P) return;
+    int* work = est + 1025;
+    prs[atomicAdd(&work[ids[p]], 1)] = p;
 }
 constexpr int X2_ROW = 144;                                // rows 4 words apart from a multiple of 32: 8 rows x 4 pieces of 16 bytes touch each bank four times
 constexpr int DW = 144;                                    // words between the parts of two warps (16 off a multiple of 32)
@@ -730,27 +765,27 @@ template <bool BIG> __device__ __forceinline__ void p1_body(const NqTab* __restr
     if (BIG && cnt <= 0) return;
     const uint8_t* rec = tab[e].rec; const uint32_t* off = reinterpret_cast<const uint32_t*>(rec); const __half* s1 = reinterpret_cast<const __half*>(rec + REC_S1); const __half* s2 = reinterpret_cast<const __half*>(rec + REC_S2);
     const int n0 = bx * 16 + wp, no = (cnt + 7) >> 3, R = (all + 15) & ~15;
-    uint32_t of[4], code2 = 0; __half sg[4][2];
+    uint32_t code2 = 0;
 #pragma unroll
-    for (int j = 0; j < 4; j++) { const int n = n0 + 64 * j; of[j] = off[n]; code2 |= off[256 + n] >> 24 << (8 * j); sg[j][0] = s1[n * 16 + g]; sg[j][1] = s1[n * 16 + g + 8]; }
+    for (int j = 0; j < 4; j++) { const int n = n0 + 64 * j; code2 |= off[256 + n] >> 24 << (8 * j); }
     if (l < 8) {
 #pragma unroll
         for (int j = 0; j < 4; j++) reinterpret_cast<uint32_t*>(sm.s2[wp][j])[l] = reinterpret_cast<const uint32_t*>(s2 + (n0 + 64 * j) * 16)[l];
     }
-    const uint8_t* xg[2];
+    int xr[2];
 #pragma unroll
-    for (int i = 0; i < 2; i++) { const int m = (tid >> 3) + 64 * i; xg[i] = m < cnt ? reinterpret_cast<const uint8_t*>(Xq) + (size_t)(prs[st + m] / 10) * 768 + (tid & 7) * 16 : nullptr; }
+    for (int i = 0; i < 2; i++) { const int m = (tid >> 3) + 64 * i; xr[i] = m < cnt ? prs[st + m] / 10 : -1; }
     {   const int m = tid >> 2, c = tid & 3;
         if (m < cnt) { const size_t row = prs[st + m] / 10; const float a = Xs[row * 8 + c], b = Xs[row * 8 + c + 4]; sm.xs[m][c] = a; sm.xs[m][c + 4] = b; } else { sm.xs[m][c] = 0.f; sm.xs[m][c + 4] = 0.f; }
     }
     uint8_t* const Y = X + (size_t)(st - hf * T2 + 16 * blockIdx.y) * 4096 + hf * T2 * 32;
     auto load = [&](int q) {
         if (q < 24) {
-            const int jq = q / 6, c = q % 6; const uint32_t o = jq == 0 ? of[0] : jq == 1 ? of[1] : jq == 2 ? of[2] : of[3]; const int by = (o >> 24) ? bytes_of(o >> 24) : 0;            // 8 sequences
+            const int jq = q / 6, c = q % 6; const uint32_t o = off[n0 + 64 * jq]; const int by = (o >> 24) ? bytes_of(o >> 24) : 0;            // 8 sequences
             const uint8_t* s = rec + ((size_t)(o & 0xFFFFFFu) << 4) + c * 8 * by; uint8_t* d = sm.w[wp][q & 1];
             for (int i = l; i < by >> 1; i += 32) cp16nq(d + 16 * i, s + 16 * i);
 #pragma unroll
-            for (int i = 0; i < 2; i++) if (xg[i]) cp16nq(sm.x[q & 1] + ((tid >> 3) + 64 * i) * X2_ROW + (tid & 7) * 16, xg[i] + c * 128);
+            for (int i = 0; i < 2; i++) if (xr[i] >= 0) cp16nq(sm.x[q & 1] + ((tid >> 3) + 64 * i) * X2_ROW + (tid & 7) * 16, reinterpret_cast<const uint8_t*>(Xq) + (size_t)xr[i] * 768 + (tid & 7) * 16 + c * 128);
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
@@ -761,7 +796,7 @@ template <bool BIG> __device__ __forceinline__ void p1_body(const NqTab* __restr
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         load(q + 1);
-        const int j = q / 6, c6 = q % 6, code = (j == 0 ? of[0] : j == 1 ? of[1] : j == 2 ? of[2] : of[3]) >> 24; const uint8_t* b = sm.w[wp][q & 1];
+        const int j = q / 6, c6 = q % 6, code = off[n0 + 64 * j] >> 24; const uint8_t* b = sm.w[wp][q & 1];
         if (c6 == 0)
 #pragma unroll
             for (int c = 0; c < 16; c++) fa[c][0] = fa[c][1] = fa[c][2] = fa[c][3] = 0.f;
@@ -778,43 +813,42 @@ template <bool BIG> __device__ __forceinline__ void p1_body(const NqTab* __restr
             });
             const uint8_t* x = sm.x[q & 1] + g * X2_ROW + t * 16; const float* xs = sm.xs[2 * t] + c6;
 #pragma unroll
-            for (int c = 0; c < 16; c += 2) if (c < no) {
-                int ia[2][4]; uint4 v[2][2];
-#pragma unroll
-                for (int d = 0; d < 2; d++) { ia[d][0] = ia[d][1] = ia[d][2] = ia[d][3] = 0; v[d][0] = *reinterpret_cast<const uint4*>(x + (c + d) * 8 * X2_ROW); v[d][1] = *reinterpret_cast<const uint4*>(x + (c + d) * 8 * X2_ROW + 64); }
-#pragma unroll
-                for (int s = 0; s < 2; s++) {
-#pragma unroll
-                    for (int d = 0; d < 2; d++) mma_i8(ia[d], a[2 * s][0], a[2 * s][1], a[2 * s][2], a[2 * s][3], v[d][s].x, v[d][s].y);
-#pragma unroll
-                    for (int d = 0; d < 2; d++) mma_i8(ia[d], a[2 * s + 1][0], a[2 * s + 1][1], a[2 * s + 1][2], a[2 * s + 1][3], v[d][s].z, v[d][s].w);
-                }
-#pragma unroll
-                for (int d = 0; d < 2; d++) { const float p = xs[(c + d) * 64], r = xs[(c + d) * 64 + 8]; float* f = fa[c + d]; f[0] = fmaf(i2f(ia[d][0]), p, f[0]); f[1] = fmaf(i2f(ia[d][1]), r, f[1]); f[2] = fmaf(i2f(ia[d][2]), p, f[2]); f[3] = fmaf(i2f(ia[d][3]), r, f[3]); }
+            for (int c = 0; c < 16; c++) if (c < no) {
+                int ia[4] = {0, 0, 0, 0};
+                const uint4 v0 = *reinterpret_cast<const uint4*>(x + c * 8 * X2_ROW);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(x + c * 8 * X2_ROW + 64);
+                mma_i8(ia, a[0][0], a[0][1], a[0][2], a[0][3], v0.x, v0.y);
+                mma_i8(ia, a[1][0], a[1][1], a[1][2], a[1][3], v0.z, v0.w);
+                mma_i8(ia, a[2][0], a[2][1], a[2][2], a[2][3], v1.x, v1.y);
+                mma_i8(ia, a[3][0], a[3][1], a[3][2], a[3][3], v1.z, v1.w);
+                const float p = xs[c * 64], r = xs[c * 64 + 8]; float* f = fa[c];
+                f[0] = fmaf(i2f(ia[0]), p, f[0]); f[1] = fmaf(i2f(ia[1]), r, f[1]); f[2] = fmaf(i2f(ia[2]), p, f[2]); f[3] = fmaf(i2f(ia[3]), r, f[3]);
             }
         }
         if (c6 < 5) continue;
         const int grp = n0 + 64 * j, seg = bx + 4 * j; const float2 cu = cu_of(code), cv = cu_of(code2 >> (8 * j) & 255u);
-        const __half h0 = j == 0 ? sg[0][0] : j == 1 ? sg[1][0] : j == 2 ? sg[2][0] : sg[3][0], h1 = j == 0 ? sg[0][1] : j == 1 ? sg[1][1] : j == 2 ? sg[2][1] : sg[3][1];
+        const __half h0 = s1[grp * 16 + g], h1 = s1[grp * 16 + g + 8];
         const float sa = code ? __half2float(h0) * (cu.y * (1.f / 256.f)) : 0.f, sb = code ? __half2float(h1) * (cu.y * (1.f / 256.f)) : 0.f;
         const float ta = __half2float(sm.s2[wp][j][g]) * (cv.y * (1.f / 256.f)), tb = __half2float(sm.s2[wp][j][g + 8]) * (cv.y * (1.f / 256.f));
-        uint32_t mk = 0; float mx[32];
+        uint32_t mk = 0;
+        {   float mx[32];
 #pragma unroll
-        for (int c = 0; c < 16; c++) {
-            if (c < no)
+            for (int c = 0; c < 16; c++) {
+                if (c < no)
 #pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    const int m = c * 8 + 2 * t + (i & 1);
-                    const float h = (fa[c][i] - cu.x * sm.xs[m][6]) * (i < 2 ? sa : sb), y = fmaxf(0.f, 16.f * (BIG ? tanh_hw(h * 0.0625f) : tanhf(h * 0.0625f)));
-                    fa[c][i] = m < cnt ? (BIG ? y * y : bf_round(y * y)) * (i < 2 ? ta : tb) : 0.f;
-                    if (fa[c][i] > 0.f) mk |= 1u << (g + (i < 2 ? 0 : 8));
-                }
-            mx[2 * c] = fmaxf(fa[c][0], fa[c][2]); mx[2 * c + 1] = fmaxf(fa[c][1], fa[c][3]);
+                    for (int i = 0; i < 4; i++) {
+                        const int m = c * 8 + 2 * t + (i & 1);
+                        const float h = (fa[c][i] - cu.x * sm.xs[m][6]) * (i < 2 ? sa : sb), y = fmaxf(0.f, 16.f * (BIG ? tanh_hw(h * 0.0625f) : tanhf(h * 0.0625f)));
+                        fa[c][i] = m < cnt ? (BIG ? y * y : bf_round(y * y)) * (i < 2 ? ta : tb) : 0.f;
+                        if (fa[c][i] > 0.f) mk |= 1u << (g + (i < 2 ? 0 : 8));
+                    }
+                mx[2 * c] = fmaxf(fa[c][0], fa[c][2]); mx[2 * c + 1] = fmaxf(fa[c][1], fa[c][3]);
+            }
+            // the largest value of every token over the 256 neurons of the block
+            fold8(mx, l, [](float a, float b) { return fmaxf(a, b); });
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const int o = (l & 28) + i; sm.mx[wp][(o >> 1) * 8 + 2 * t + (o & 1)] = mx[i]; }
         }
-        // the largest value of every token over the 256 neurons of the block
-        fold8(mx, l, [](float a, float b) { return fmaxf(a, b); });
-#pragma unroll
-        for (int i = 0; i < 4; i++) { const int o = (l & 28) + i; sm.mx[wp][(o >> 1) * 8 + 2 * t + (o & 1)] = mx[i]; }
         mk = __reduce_or_sync(~0u, mk); if (l == 0) Mk[(BIG ? (size_t)blockIdx.y * 512 + hf * 256 : (size_t)blockIdx.y * 256) + grp] = (uint16_t)mk;
         __syncthreads();
         {   const int m = tid >> 2; float v = 0.f;
@@ -825,27 +859,28 @@ template <bool BIG> __device__ __forceinline__ void p1_body(const NqTab* __restr
         }
         __syncthreads();
         // whole numbers; 16 tokens at a time go out in rows of 16 bytes
-        int su[32]; uint8_t* out = reinterpret_cast<uint8_t*>(sm.mx[wp]);
+        {   int su[32]; uint8_t* out = reinterpret_cast<uint8_t*>(sm.mx[wp]);
 #pragma unroll
-        for (int c2 = 0; c2 < 16; c2 += 2) {
-            if (c2 >= no) { su[2 * c2] = su[2 * c2 + 1] = su[2 * c2 + 2] = su[2 * c2 + 3] = 0; continue; }
+            for (int c2 = 0; c2 < 16; c2 += 2) {
+                if (c2 >= no) { su[2 * c2] = su[2 * c2 + 1] = su[2 * c2 + 2] = su[2 * c2 + 3] = 0; continue; }
 #pragma unroll
-            for (int d = 0; d < 2; d++)
+                for (int d = 0; d < 2; d++)
 #pragma unroll
-                for (int i = 0; i < 2; i++) {
-                    const int m = (c2 + d) * 8 + 2 * t + i; const float inv = 1.f / sm.sc[m];
-                    const int a = __float_as_int(fa[c2 + d][i] * inv + 12582912.f) & 0x3FFFFF, b = __float_as_int(fa[c2 + d][2 + i] * inv + 12582912.f) & 0x3FFFFF, a8 = min(a, 255), b8 = min(b, 255);
-                    out[(m & 15) * 16 + g] = (uint8_t)a8; out[(m & 15) * 16 + g + 8] = (uint8_t)b8; su[2 * (c2 + d) + i] = a8 + b8;
-                }
-            __syncwarp();
-            // word i of the row of token m: every other word of the window's row
+                    for (int i = 0; i < 2; i++) {
+                        const int m = (c2 + d) * 8 + 2 * t + i; const float inv = 1.f / sm.sc[m];
+                        const int a = __float_as_int(fa[c2 + d][i] * inv + 12582912.f) & 0x3FFFFF, b = __float_as_int(fa[c2 + d][2 + i] * inv + 12582912.f) & 0x3FFFFF, a8 = min(a, 255), b8 = min(b, 255);
+                        out[(m & 15) * 16 + g] = (uint8_t)a8; out[(m & 15) * 16 + g + 8] = (uint8_t)b8; su[2 * (c2 + d) + i] = a8 + b8;
+                    }
+                __syncwarp();
+                // word i of the row of token m: every other word of the window's row
 #pragma unroll
-            for (int i = 0; i < 2; i++) *reinterpret_cast<uint32_t*>(Y + ((size_t)(grp >> 1) * R + c2 * 8 + (l >> 2) + 8 * i) * 32 + 8 * t + 4 * (grp & 1)) = reinterpret_cast<const uint32_t*>(out)[l + 32 * i];
-            __syncwarp();
+                for (int i = 0; i < 2; i++) *reinterpret_cast<uint32_t*>(Y + ((size_t)(grp >> 1) * R + c2 * 8 + (l >> 2) + 8 * i) * 32 + 8 * t + 4 * (grp & 1)) = reinterpret_cast<const uint32_t*>(out)[l + 32 * i];
+                __syncwarp();
+            }
+            fold8(su, l, [](int a, int b) { return a + b; });
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const int o = (l & 28) + i; sm.mx[wp][(o >> 1) * 8 + 2 * t + (o & 1)] = i2f(su[i]) * cv.x; }
         }
-        fold8(su, l, [](int a, int b) { return a + b; });
-#pragma unroll
-        for (int i = 0; i < 4; i++) { const int o = (l & 28) + i; sm.mx[wp][(o >> 1) * 8 + 2 * t + (o & 1)] = i2f(su[i]) * cv.x; }
         __syncthreads();
         {   const int m = tid >> 2; float v = 0.f;
 #pragma unroll
